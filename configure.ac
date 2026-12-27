@@ -289,11 +289,12 @@ AC_SUBST([iproutedir])
 DAEMON_LIBS=
 AC_SUBST(DAEMON_LIBS)
 
-m4_foreach_w([feature], [fast-helpers memory-optimizations filter-ir-opt filter-compiler filter-batch bgp-optimizations bgp-reordering cli-scheduling aux-workers damping], [
+m4_foreach_w([feature], [fast-helpers memory-optimizations filter-ir-opt filter-compiler llvm-aot filter-batch bgp-optimizations bgp-reordering cli-scheduling aux-workers damping], [
   AC_ARG_ENABLE(feature, AS_HELP_STRING([--disable-]feature, [disable ]feature), [],
     [AS_VAR_SET([enable_]AS_TR_SH(feature), [yes])])
 ])
 AS_IF([test "$enable_filter_compiler" = no], [
+  enable_llvm_aot=no
   enable_filter_batch=no
 ])
 AS_IF([test "$enable_bgp_optimizations" = no], [enable_bgp_reordering=no])
@@ -304,7 +305,19 @@ AS_IF([test "$enable_filter_compiler" = yes], [
   AC_SEARCH_LIBS([dlopen], [dl], [], [AC_MSG_ERROR([Dynamic loading is unavailable])])
 ])
 DAEMON_LIBS="$DAEMON_LIBS -lm"
-m4_foreach_w([feature], [fast-helpers memory-optimizations filter-ir-opt filter-compiler filter-batch bgp-optimizations bgp-reordering cli-scheduling aux-workers damping], [
+AC_ARG_VAR([LLVM_CONFIG], [path to llvm-config])
+AC_ARG_VAR([LD_LLD], [path to ld.lld])
+AS_IF([test "$enable_llvm_aot" = yes], [
+  AC_PATH_PROG([LLVM_CONFIG], [llvm-config])
+  AC_PATH_PROG([LD_LLD], [ld.lld])
+  AS_IF([test -z "$LLVM_CONFIG" || test -z "$LD_LLD"],
+    [AC_MSG_ERROR([LLVM AOT requires llvm-config and ld.lld. Use --disable-llvm-aot to omit it.])])
+  LLVM_CFLAGS=$("$LLVM_CONFIG" --cflags) || AC_MSG_ERROR([Could not read LLVM C flags])
+  LLVM_LIBS=$("$LLVM_CONFIG" --ldflags --libs core native passes --system-libs | tr '\n' ' ')
+])
+AC_SUBST([LLVM_CFLAGS])
+AC_SUBST([LLVM_LIBS])
+m4_foreach_w([feature], [fast-helpers memory-optimizations filter-ir-opt filter-compiler llvm-aot filter-batch bgp-optimizations bgp-reordering cli-scheduling aux-workers damping], [
   AS_VAR_IF([enable_]AS_TR_SH(feature), [yes],
     [AC_DEFINE_UNQUOTED([CONFIG_]AS_TR_CPP(feature), [1], [Build ]feature)])
   AC_SUBST([enable_]AS_TR_SH(feature))

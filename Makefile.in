@@ -43,6 +43,9 @@ plugins=
 ifeq (@enable_filter_compiler@,yes)
 plugins+=$(objdir)/plugins/dummy.so
 endif
+ifeq (@enable_llvm_aot@,yes)
+plugins+=$(objdir)/plugins/llvm-aot.so $(objdir)/plugins/bird-llvm-compile
+endif
 runstatedir=@runstatedir@
 docdir=@prefix@/doc
 
@@ -119,6 +122,14 @@ include $(addsuffix /Makefile,$(addprefix $(srcdir)/,$(dirs)))
 $(objdir)/plugins/dummy.so: $(srcdir)/plugins/filter-dummy/plugin.c $(srcdir)/filter/compiler_plugin.h
 	$(Q)mkdir -p $(@D)
 	$(Q)$(CC) $(CFLAGS) -fPIC -shared -Wl,-z,defs -o $@ $< -ldl
+
+$(objdir)/plugins/llvm-aot.so: $(srcdir)/plugins/filter-llvm-aot/plugin.c $(srcdir)/filter/compiler_plugin.h $(srcdir)/plugins/filter-llvm-aot/backend.h
+	$(Q)mkdir -p $(@D)
+	$(Q)$(CC) $(CFLAGS) @LLVM_CFLAGS@ -DBIRD_LLD='"@LD_LLD@"' -fPIC -shared -Wl,-z,defs -o $@ $< -ldl
+
+$(objdir)/plugins/bird-llvm-compile: $(srcdir)/plugins/filter-llvm-aot/driver.c $(srcdir)/plugins/filter-llvm-aot/emit.c $(srcdir)/plugins/filter-llvm-aot/backend.h $(srcdir)/filter/compiler_plugin.h
+	$(Q)mkdir -p $(@D)
+	$(Q)$(CC) $(CFLAGS) @LLVM_CFLAGS@ -o $@ $(filter %.c,$^) @LLVM_LIBS@
 
 clean::
 	rm -f $(plugins)
