@@ -46,6 +46,7 @@
 #undef LOCAL_DEBUG
 
 #include "nest/bird.h"
+#include "filter/compiler.h"
 #include "nest/route.h"
 #include "nest/protocol.h"
 #include "nest/iface.h"
@@ -201,6 +202,7 @@ config_free(struct config *c)
     return;
 
   ASSERT(!c->obstacle_count);
+  fc_destroy(c);
 
   rfree(c->pool);
 }
@@ -297,6 +299,7 @@ config_do_commit(struct config *c, int type)
 
   DBG("filter_commit\n");
   filter_commit(c, old_config);
+  fc_commit(c);
   DBG("sysdep_commit\n");
   int force_restart = sysdep_commit(c, old_config);
   DBG("global_commit\n");
@@ -319,7 +322,12 @@ static void
 config_done(void *unused UNUSED)
 {
   if (config->shutdown)
+  {
+    /* The shutdown configuration borrows the old pool but owns no programs. */
+    if (old_config)
+      fc_destroy(old_config);
     sysdep_shutdown_done();
+  }
 
   configuring = 0;
   if (old_config)
@@ -548,6 +556,8 @@ order_shutdown(int gr)
 
   c = lp_alloc(config->mem, sizeof(struct config));
   memcpy(c, config, sizeof(struct config));
+  c->compiler = NULL;
+  c->filter_roots = NULL;
   init_list(&c->protos);
   init_list(&c->tables);
   init_list(&c->mpls_domains);

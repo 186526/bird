@@ -7,6 +7,7 @@
  */
 
 #include "nest/bird.h"
+#include "filter/compiler.h"
 #include "lib/poptrie.h"
 #include "nest/protocol.h"
 #include "nest/route.h"
@@ -143,6 +144,7 @@ cmd_show_memory(void)
   cli_msg(-1018, "%-17s " SIZE_FORMAT, "Active pages:", SIZE_ARGS(active));
   cli_msg(-1018, "%-17s " SIZE_FORMAT, "Kept free pages:", SIZE_ARGS(kept));
   cli_msg(-1018, "%-17s " SIZE_FORMAT, "Cold free pages:", SIZE_ARGS(cold));
+  fc_show(this_cli);
 
   cli_msg(0, "");
 }

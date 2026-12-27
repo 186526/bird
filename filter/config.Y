@@ -11,9 +11,10 @@
 CF_HDR
 
 #include "filter/f-inst.h"
+#include "filter/compiler.h"
 #include "filter/data.h"
-
 #include "lib/poptrie.h"
+
 CF_DEFINES
 
 static inline u32 pair(u32 a, u32 b) { return (a << 16) | b; }
@@ -365,6 +366,7 @@ assert_assign(struct f_lval *lval, struct f_inst *expr, const char *start, const
 CF_DECLS
 
 CF_KEYWORDS_EXCLUSIVE(IN)
+CF_KEYWORDS(COMPILER, OPTIONS, MODE, SYNC, ASYNC)
 CF_KEYWORDS(FUNCTION, PRINT, PRINTN, UNSET, RETURN,
 	ACCEPT, REJECT, ERROR,
 	INT, BOOL, IP, PREFIX, RD, MAC, PAIR, QUAD, EC, LC, ENUM,
@@ -409,6 +411,19 @@ CF_KEYWORDS(FUNCTION, PRINT, PRINTN, UNSET, RETURN,
 CF_GRAMMAR
 
 conf: filter_def ;
+conf: FILTER COMPILER TEXT ';' {
+     new_config->compiler_name = $3;
+     new_config->compiler_options = NULL;
+   }
+ | FILTER COMPILER TEXT OPTIONS TEXT ';' {
+     new_config->compiler_name = $3;
+     new_config->compiler_options = $5;
+   }
+ | FILTER COMPILER MODE SYNC ';' { new_config->compiler_mode = FC_SYNC; }
+ | FILTER COMPILER MODE ASYNC ';' { new_config->compiler_mode = FC_ASYNC; }
+ | FILTER COMPILER MODE OFF ';' { new_config->compiler_mode = FC_OFF; }
+ ;
+
 filter_def:
    FILTER symbol {
      $2 = cf_define_symbol(new_config, $2, SYM_FILTER, filter, NULL);
@@ -417,6 +432,7 @@ filter_def:
    } filter_body {
      struct filter *f = cfg_alloc(sizeof(struct filter));
      *f = (struct filter) { .sym = $2, .root = $4 };
+     fc_register(new_config, f);
      $2->filter = f;
 
      cf_pop_scope(new_config);
@@ -550,6 +566,7 @@ filter:
    } filter_body {
      struct filter *f = cfg_alloc(sizeof(struct filter));
      *f = (struct filter) { .root = $2 };
+     fc_register(new_config, f);
      $$ = f;
 
      cf_pop_scope(new_config);

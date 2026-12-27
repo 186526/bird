@@ -47,6 +47,8 @@ struct f_line;
 struct filter {
   struct symbol *sym;
   const struct f_line *root;
+  struct filter *next_root;
+  struct fc_program *program;
 };
 
 struct rte;

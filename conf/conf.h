@@ -18,6 +18,10 @@
 
 /* Configuration structure */
 struct config {
+  const char *compiler_name, *compiler_options;
+  enum { FC_ASYNC, FC_SYNC, FC_OFF } compiler_mode;
+  struct fc_config *compiler;
+  struct filter *filter_roots;
   size_t prefix_index_bytes;
   pool *pool;				/* Pool the configuration is stored in */
   linpool *mem;				/* Linear pool containing configuration data */

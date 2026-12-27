@@ -11,6 +11,7 @@
 #include "conf/conf.h"
 #include "filter/filter.h"
 #include "filter/f-inst.h"
+#include "filter/compiler.h"
 #include "lib/idm.h"
 #include "nest/protocol.h"
 #include "nest/route.h"
@@ -39,6 +40,7 @@ f_new_where(struct f_inst *where)
 
   struct filter *f = cfg_allocz(sizeof(struct filter));
   f->root = f_linearize(cond, 0);
+  fc_register(new_config, f);
   return f;
 }
 

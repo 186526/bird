@@ -289,9 +289,22 @@ AC_SUBST([iproutedir])
 DAEMON_LIBS=
 AC_SUBST(DAEMON_LIBS)
 
-m4_foreach_w([feature], [fast-helpers memory-optimizations], [
+m4_foreach_w([feature], [fast-helpers memory-optimizations filter-ir-opt filter-compiler filter-batch bgp-optimizations bgp-reordering cli-scheduling aux-workers damping], [
   AC_ARG_ENABLE(feature, AS_HELP_STRING([--disable-]feature, [disable ]feature), [],
     [AS_VAR_SET([enable_]AS_TR_SH(feature), [yes])])
+])
+AS_IF([test "$enable_filter_compiler" = no], [
+  enable_filter_batch=no
+])
+AS_IF([test "$enable_bgp_optimizations" = no], [enable_bgp_reordering=no])
+AS_IF([test "$enable_aux_workers" = yes && test "$enable_pthreads" != yes],
+  [AC_MSG_ERROR([Auxiliary workers require pthreads. Use --disable-aux-workers.])])
+AS_IF([test "$enable_filter_compiler" = yes], [
+  AC_CHECK_HEADERS([dlfcn.h], [], [AC_MSG_ERROR([Filter compiler requires dlfcn.h])])
+  AC_SEARCH_LIBS([dlopen], [dl], [], [AC_MSG_ERROR([Dynamic loading is unavailable])])
+])
+DAEMON_LIBS="$DAEMON_LIBS -lm"
+m4_foreach_w([feature], [fast-helpers memory-optimizations filter-ir-opt filter-compiler filter-batch bgp-optimizations bgp-reordering cli-scheduling aux-workers damping], [
   AS_VAR_IF([enable_]AS_TR_SH(feature), [yes],
     [AC_DEFINE_UNQUOTED([CONFIG_]AS_TR_CPP(feature), [1], [Build ]feature)])
   AC_SUBST([enable_]AS_TR_SH(feature))
@@ -500,6 +513,8 @@ AC_SUBST([CLIENT_LIBS])
 mkdir -p $objdir/sysdep
 AC_CONFIG_HEADERS([$objdir/sysdep/autoconf.h:sysdep/autoconf.h.in])
 AC_CONFIG_FILES([Makefile:Makefile.in])
+fc_build_id=$(printf '%s\n' "$CC" "$CPPFLAGS" "$CFLAGS" "$LDFLAGS" "$LLVM_CFLAGS" | cksum | cut -d' ' -f1)
+AC_DEFINE_UNQUOTED([BIRD_FC_BUILD_ID], ["$fc_build_id"], [Compilation flags fingerprint])
 AC_OUTPUT
 
 AC_MSG_RESULT()

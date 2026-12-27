@@ -42,6 +42,7 @@
 #include "conf/conf.h"
 #include "filter/filter.h"
 #include "filter/f-inst.h"
+#include "filter/compiler.h"
 #include "filter/data.h"
 
 
@@ -209,7 +210,7 @@ static struct tbf rl_runtime_err = TBF_DEFAULT_LOG_LIMITS;
  * TWOARGS macro to get both of them evaluated.
  */
 static enum filter_return
-interpret(struct filter_state *fs, const struct f_line *line, uint argc, const struct f_val *argv, struct f_val *val)
+interpret_from(struct filter_state *fs, const struct f_line *line, uint argc, const struct f_val *argv, struct f_val *val, uint start)
 {
   /* No arguments allowed */
   ASSERT_DIE(line->args == argc);
@@ -225,7 +226,7 @@ interpret(struct filter_state *fs, const struct f_line *line, uint argc, const s
   /* The same as with the value stack. Not resetting the stack completely for performance reasons. */
   fstk->ecnt = 1;
   fstk->estk[0].line = line;
-  fstk->estk[0].pos = 0;
+  fstk->estk[0].pos = start;
 
 #define curline fstk->estk[fstk->ecnt-1]
 #define prevline fstk->estk[fstk->ecnt-2]
@@ -286,6 +287,18 @@ interpret(struct filter_state *fs, const struct f_line *line, uint argc, const s
   return F_ERROR;
 }
 
+static enum filter_return
+interpret(struct filter_state *fs, const struct f_line *line, uint argc, const struct f_val *argv, struct f_val *val)
+{
+  return interpret_from(fs, line, argc, argv, val, 0);
+}
+
+uint32_t
+fc_resume(struct filter_state *fs, const struct f_line *line, uint32_t pc)
+{
+  return interpret_from(fs, line, 0, NULL, NULL, pc);
+}
+
 /**
  * f_run - run a filter for a route
  * @filter: filter to run
@@ -339,7 +352,10 @@ f_run_args(const struct filter *filter, struct rte **rte, struct linpool *tmp_po
   LOG_BUFFER_INIT(filter_state.buf);
 
   /* Run the interpreter itself */
-  enum filter_return fret = interpret(&filter_state, filter->root, argc, argv, NULL);
+  uint result = (!argc && filter->program) ?
+    fc_run(filter, &filter_state, *rte) : BIRD_FC_CONTINUE;
+  enum filter_return fret = (result == BIRD_FC_CONTINUE) ?
+    interpret(&filter_state, filter->root, argc, argv, NULL) : result;
 
   if (filter_state.pending && (fret == F_ACCEPT || !(flags & FF_DISCARD_REJECT)))
     f_rta_cow(&filter_state);

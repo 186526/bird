@@ -1,4 +1,5 @@
 src := filter.c data.c f-util.c tree.c trie.c inst-gen.c
+src += compiler.c compiler_cache.c opt_ir.c opt_serialize.c
 obj := $(src-o-files)
 $(all-daemon)
 $(cf-local)

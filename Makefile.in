@@ -35,6 +35,14 @@ bindir=@bindir@
 sbindir=@sbindir@
 sysconfdir=@sysconfdir@
 localstatedir=@localstatedir@
+libdir=@libdir@
+fcdir=$(libdir)/bird/filters
+fccache=$(localstatedir)/cache/bird/fc
+CPPFLAGS+=-DBIRD_FC_DIR='"$(fcdir)"' -DBIRD_FC_CACHE='"$(fccache)"'
+plugins=
+ifeq (@enable_filter_compiler@,yes)
+plugins+=$(objdir)/plugins/dummy.so
+endif
 runstatedir=@runstatedir@
 docdir=@prefix@/doc
 
@@ -72,7 +80,7 @@ cleangoals := clean distclean testsclean
 
 all: daemon cli
 
-daemon: $(daemon)
+daemon: $(daemon) $(plugins)
 cli: $(client)
 
 $(daemon): LIBS += $(DAEMON_LIBS)
@@ -107,6 +115,13 @@ clean = $(eval $(call clean_in,$(1)))
 
 # Include main Makefiles of the directories
 include $(addsuffix /Makefile,$(addprefix $(srcdir)/,$(dirs)))
+
+$(objdir)/plugins/dummy.so: $(srcdir)/plugins/filter-dummy/plugin.c $(srcdir)/filter/compiler_plugin.h
+	$(Q)mkdir -p $(@D)
+	$(Q)$(CC) $(CFLAGS) -fPIC -shared -Wl,-z,defs -o $@ $< -ldl
+
+clean::
+	rm -f $(plugins)
 
 # Generic rules
 # Object file rules
@@ -206,6 +221,11 @@ cscope:
 # Install
 
 install: all
+ifneq ($(plugins),)
+	$(INSTALL) -d $(DESTDIR)$(fcdir)
+	$(INSTALL_PROGRAM) $(plugins) $(DESTDIR)$(fcdir)/
+	$(INSTALL) -d -m 0700 $(DESTDIR)$(fccache)
+endif
 	$(INSTALL) -d $(DESTDIR)/$(sbindir) $(DESTDIR)/$(sysconfdir) $(DESTDIR)/$(runstatedir)
 	for BIN in bird @CLIENT@ ; do								\
 		$(INSTALL_PROGRAM) $(exedir)/$$BIN $(DESTDIR)/$(sbindir)/$$BIN ;		\

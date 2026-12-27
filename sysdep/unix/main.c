@@ -24,6 +24,7 @@
 #include <libgen.h>
 
 #include "nest/bird.h"
+#include "filter/compiler.h"
 #include "lib/lists.h"
 #include "lib/resource.h"
 #include "lib/socket.h"
@@ -754,6 +755,7 @@ async_shutdown(void)
 void
 sysdep_shutdown_done(void)
 {
+  fc_stop();
   unlink_pid_file();
   cli_deafen(main_control_socket);
   log_msg(L_FATAL "Shutdown completed");
