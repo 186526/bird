@@ -6,11 +6,25 @@ possibly a cleaner way to install BIRD than manually.
 
 To install BIRD manually from the source tarball, you need to first build it.
 
+The default build requires pthreads, LLVM development headers, llvm-config
+and ld.lld. Set LLVM_CONFIG and LD_LLD to select versioned executables.
+Use --disable-llvm-aot to build only the reference plugin or
+--disable-filter-compiler to omit both plugins. With --disable-aux-workers
+compilation runs synchronously.
+
 $ ./configure
 $ make
 
-After this, you get binaries bird, birdc and birdcl which will run perfectly
-from wherever you put them. You can install them to the system paths if you want.
+To run bird, birdc and birdcl from the build directory, first set
+
+$ export BIRD_FC_DIR="$PWD/obj/plugins"
+$ export BIRD_FC_CACHE="$(mktemp -d)"
+
+Use a private cache owned by the account that runs bird. The installed
+defaults are LIBDIR/bird/filters and LOCALSTATEDIR/cache/bird/fc. When
+installing as root and running as a different user, arrange ownership of
+the cache for the runtime account. Keep plugins and bird-llvm-compile
+under administrator control. To install the binaries and plugins, run
 
 # make install
 

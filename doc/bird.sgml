@@ -1163,6 +1163,27 @@ inherited from templates can be updated by new definitions.
 	<ref id="bgp-export-table" name="export table"> (for respective
 	direction). Default: on.
 
+	<tag><label id="proto-damping">import damping [on | off | { <m/options/ }]</tag>
+	Enable route flap damping on the import channel. It is off by default.
+	Internal BGP sessions ignore this setting. A route with a penalty above
+	the suppression threshold remains in the table but cannot be selected
+	or exported. It becomes eligible again when its penalty decays to the
+	reuse threshold. Set <cf/damping = false;/ in the import filter to
+	exempt a route and discard its history. The default parameters are
+<code>
+import damping {
+	half life 900;
+	suppress 6000;
+	reuse 750;
+	max suppress time 3600;
+	withdraw penalty 1000;
+	readvertise penalty 0;
+	change penalty 500;
+};
+</code>
+	Times are in seconds. A suppressed route counts towards the receive
+	limit. The import limit is checked again when the route is released.
+
 	<tag><label id="proto-import-limit">import limit [<m/number/ | off ] [action warn | block | restart | disable]</tag>
 	Specify an import route limit (a maximum number of routes imported from
 	the protocol) and optionally the action to be taken when the limit is
@@ -1444,6 +1465,14 @@ This argument can be omitted if there exists only a single instance.
 	Show the list of symbols defined in the configuration (names of
 	protocols, routing tables etc.).
 
+	<tag>show damping [<m/protocol/[.<m/channel/]] [<m/prefix/]</tag>
+	List penalties, flap counts and estimated time to reuse. Use
+	<cf/show route damped all/ to inspect suppressed routes.
+
+	<tag>clear damping [<m/protocol/[.<m/channel/]] [<m/prefix/]</tag>
+	Forget matching histories and release suppressed routes. This command
+	requires an unrestricted control connection.
+
 	<tag><label id="cli-show-route">show route [[(for|in)] <m/prefix/|for <m/IP/] [table (<m/t/|all)] [(import|export) table <m/p/.<m/c/] [filter <m/f/|where <m/cond/] [(export|preexport|noexport) <m/p/] [protocol <m/p/] [(stats|count)] [<m/options/]</tag>
 	Show contents of specified routing tables, that is routes, their metrics
 	and (in case the <cf/all/ switch is given) all their attributes.
@@ -1668,6 +1697,16 @@ declare variables after the <cf/function/ line, but before the first <cf/{/.
 Functions are called like in C: <cf>name(); with_parameters(5);</cf>. Function
 may return values using the <cf>return <m/[expr]/</cf> command. Returning a
 value exits from current function (this is similar to C).
+
+<p>The optional global <cf/filter compiler/ statements select a filter
+backend and its compilation mode. The defaults are
+<code>
+filter compiler "llvm-aot";
+filter compiler mode async;
+</code>
+Use <cf/sync/ to wait for compilation or <cf/off/ to disable plugin execution.
+The interpreter handles unsupported filters and compilation failures.
+The command <cf/show memory/ reports loaded filters, cache hits and calls.
 
 <p>Filters are defined in a way similar to functions except they cannot have
 explicit parameters and cannot return. They get a route table entry as an implicit parameter, it
@@ -5253,7 +5292,8 @@ The behavior can be modified by following configuration parameters:
 	<tag><label id="mrt-table">table <m/name/ | "<m/pattern/"</tag>
 	Specify a routing table (or a set of routing tables described by a
 	wildcard pattern) that are to be dumped by the MRT protocol instance.
-	Default: the master table.
+	By default the protocol dumps the default IPv4 and IPv6 tables.
+	Include %N in the file name to keep their output separate.
 
 	<tag><label id="mrt-filter">filter { <m/filter commands/ }</tag>
 	The MRT protocol allows to specify a filter that is applied to routes as

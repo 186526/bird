@@ -34,6 +34,7 @@ Reply codes of BIRD command-line interface
 0023	Evaluation of expression
 0024	Graceful restart status report
 0025	Graceful restart ordered
+0030	Damping histories cleared and routes released
 
 1000	BIRD version
 1001	Interface list
@@ -63,11 +64,14 @@ Reply codes of BIRD command-line interface
 1025	Show Babel entries
 1026	Show MPLS ranges
 1028	Show RAdv interfaces
+1029	Route flap damping history
+
+2029	Route flap damping heading
 
 8000	Reply too long
 8001	Route not found
 8002	Configuration file error
-8003	No protocols match
+8003	No matching protocols or channels with damping
 8004	Stopped due to reconfiguration
 8005	Protocol is down => cannot dump
 8006	Reload failed

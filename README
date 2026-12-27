@@ -51,6 +51,11 @@ How to install BIRD
 
 See the file INSTALL for information about installation from source code.
 
+This branch builds the LLVM filter compiler and the dummy reference plugin.
+For a source-tree run, use the absolute plugin and cache paths in INSTALL.
+See doc/filter-compiler.md for the plugin contract and test commands.
+Route flap damping is disabled on each channel until explicitly configured.
+
 Documentation
 =============
 

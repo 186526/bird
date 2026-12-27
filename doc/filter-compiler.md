@@ -1,0 +1,161 @@
+# Filter compiler plugins for BIRD 2
+
+## Build and run
+
+From the top of a BIRD source checkout, with LLVM headers, llvm-config,
+ld.lld, pthreads and the normal BIRD build dependencies installed, run
+
+```sh
+autoreconf
+./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var
+make -j4
+export BIRD_FC_DIR="$PWD/obj/plugins"
+export BIRD_FC_CACHE="$(mktemp -d)"
+make test
+```
+
+Use absolute paths. For an installed daemon the defaults are
+`$libdir/bird/filters` and `$localstatedir/cache/bird/fc`. The plugin directory
+and its parent directories must be controlled by the administrator. The
+daemon account must own its cache directory. Group or world writable cache
+directories, symlinks and writable cache entries are rejected. Keep the
+parent directories private as well. A plugin executes native code with the
+daemon's privileges. Only install trusted plugins.
+
+The default configuration selects LLVM with asynchronous compilation.
+These global statements explicitly select the backend and request O3
+instead of the default O2.
+
+```bird
+filter compiler "llvm-aot" options "opt-level=3";
+filter compiler mode async;
+```
+
+Use `mode sync` to wait for compilation, or `mode off` to disable plugins.
+The IR interpreter remains available with plugins off. Use
+`filter compiler "dummy";` to exercise the reference interpreter through
+the plugin ABI. Check `birdc show memory` for loads, cache hits, misses,
+failures, skipped filters, scalar calls, batches, continuations and compiler
+child process accounting. A batch counts as one invocation. These counters
+belong to the active configuration. Temporary CLI queries that own a
+separate compiler instance are excluded.
+
+## Implement a backend
+
+The public header is [filter/compiler_plugin.h](../filter/compiler_plugin.h).
+Build the reference backend without linking daemon objects.
+
+```sh
+cc -I. -fPIC -shared -Wl,-z,defs -o "$BIRD_FC_DIR/dummy.so" plugins/filter-dummy/plugin.c
+```
+
+* Export the constant descriptor `bird_fc_plugin_v1`. Match the plugin name
+  to the file stem. Set the ABI version, structure size, capability flags,
+  and backend version. Change the backend version when generated code or
+  its private calling convention changes.
+* Check the host ABI version and structure sizes before using any callbacks.
+  Return a per-configuration instance from `init`. Copy retained options.
+  Compilation and loading may run concurrently with evaluation. Never
+  borrow the routing daemon's pools or save route pointers in the instance.
+* The host lends `compile` a snapshot of the instruction array and name for
+  the duration of the call. For an in-memory backend the output path is
+  null. Return a compiled descriptor through the output parameter. For
+  `BIRD_FC_CAP_AOT`, write the object to the supplied temporary path and
+  implement `load` to return the descriptor after publication. Both
+  callbacks return zero on success.
+* Initialize the descriptor's size, private pointer, `eval_one`, optional
+  `eval_batch` and `release`. Pair calls to `alloc_exec_meta` with
+  `free_exec_meta`. Free the descriptor and its code in `release`. The
+  host keeps the module loaded until all configurations and outstanding
+  jobs that use it have released their references.
+
+Each instruction writes its own numbered slot. The IR has up to 64 slots
+and only forward branches. Arithmetic wraps at 32 bits. Pass opaque
+`FC_READ` IDs to the host's read and prefetch helpers. Return `FC_RETURN`
+immediates unchanged. On `FC_STEP`, call `fallback_step` with the supplied
+program counter and return the resulting verdict. The host emits a
+continuation only at an empty stack boundary. Restarting after a write
+or a log statement could duplicate effects.
+
+The current lowering handles scalar arithmetic and comparisons, selected
+route fields, a prefix set, AS path length and endpoints, short argumentless
+functions and consecutive guard clauses. Unsupported expressions stay in
+the interpreter. The original filter lines remain available for configuration
+comparison, source locations and interpreter execution.
+
+Batch evaluation receives opaque context pointers in route order, an
+element count of at most 16 and an output array. Return the number of
+completed leading entries and leave remaining contexts untouched. The
+LLVM backend issues prefetches across lanes before evaluating the group.
+BIRD uses batches on eligible BGP updates, BGP import and export reloads
+and route queries. Only independent filters with complete verdicts are
+eligible. Damping, route limits and multiple import paths restrict reload
+batching. The routing thread commits results in input order before
+releasing temporary storage.
+
+## Compilation and cache lifetime
+
+The host looks up cached objects at configuration activation. The key
+includes the normalized instructions, filter name, referenced prefix
+set, plugin and ABI versions, options, build and target information.
+The LLVM plugin runs `bird-llvm-compile` to generate position-independent
+code with the LLVM C API and uses LLD to link a shared object. An appended
+SHA-256 checksum detects corruption and object mix-ups. It does not
+authenticate untrusted code. Publication uses an atomic rename. Cache
+eviction uses last access recorded in the file modification time with a
+256 MiB limit on published entries.
+
+On a miss, two workers share a queue limited to 64 jobs and 16 MiB of
+submitted data. The main loop installs results only while their owner
+is active and the 30-second deadline has not expired. Loading failures,
+queue saturation and missed deadlines leave the interpreter active.
+The event loop releases discarded results. Shutdown joins the workers
+before unloading plugin libraries.
+
+## Validation and porting
+
+Run the local checks from the build root. The last three commands require
+a sibling checkout of BIRD2-Rust at 7ea0dfcf. The reload tests require
+Linux user and network namespaces.
+
+```sh
+python3 -B test/compiler.py --reloads 100
+python3 -B test/cli_scheduling.py
+python3 -B test/next_hop_filtered.py
+python3 -B test/damping_limits.py
+python3 -B test/perf/test_mappers.py
+python3 -B test/reload_batch.py --plugin dummy
+python3 -B test/reload_batch.py --plugin llvm-aot
+```
+
+For the benchmark tools, set REF to an unmodified BIRD 2.20.1 executable,
+COMPAT to a build made with `--disable-bgp-reordering`, and OUT to a fresh
+results directory. Keep the same CPU affinity across runs.
+
+```sh
+python3 -B test/perf/test_differential.py
+python3 -B test/perf/differential.py --ref "$REF" --new "$COMPAT" --suite ip4 ip6 --routes 5000 --mode strict --out "$OUT/strict"
+python3 -B test/perf/differential.py --ref "$REF" --new "$PWD/bird" --suite ip4 ip6 --routes 5000 --mode optimized --out "$OUT/optimized"
+python3 -B test/perf/measure.py --ref "$REF" --new "$PWD/bird" --rust ../BIRD2-Rust/target/release/bird --bird3 ../bird3/bird --out "$OUT/filters" --repeat 3 --select filters
+```
+
+Strict replay compares UPDATE bytes. Optimized replay compares decoded
+events. Both check route snapshots. Keep the raw output and inspect
+`summary.json` for failures and missing samples before using `phases.csv`.
+
+The build switches are `--disable-fast-helpers`, `--disable-memory-optimizations`,
+`--disable-filter-ir-opt`, `--disable-filter-compiler`, `--disable-llvm-aot`,
+`--disable-filter-batch`, `--disable-bgp-optimizations`, `--disable-bgp-reordering`,
+`--disable-cli-scheduling`, `--disable-aux-workers` and `--disable-damping`.
+Disabling the host disables LLVM and batching. Disabling workers makes
+compilation synchronous. Disabling damping rejects attempts to enable it.
+
+When porting the host, adapt configuration destruction, event-loop wakeups,
+the filter stack continuation and route read helpers together. Preserve
+the distinction between a borrowed batch and a retained query configuration.
+For a multithreaded routing core provide per-thread accounting and synchronize
+publication and retirement of compiled code before sharing configurations.
+For damping, port channel lifetime hooks and route eligibility checks across
+all consumers together. Pipe applies the import filter on the opposite
+channel's export path. Keep that direction and the source/path identity
+when testing flap history across a reload.
