@@ -180,6 +180,9 @@ typedef struct rtable {
 #ifdef CONFIG_FAST_HELPERS
   struct roa_index *roa_index;
 #endif
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  struct path_index *path_index;
+#endif
   struct rtable_config *config;		/* Configuration of this table */
   struct config *deleted;		/* Table doesn't exist in current configuration,
 					 * delete as soon as use_count becomes 0 and remove

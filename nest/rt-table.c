@@ -109,6 +109,7 @@
 #include "filter/compiler.h"
 #include "filter/data.h"
 #include "nest/roa-index.h"
+#include "nest/path-index.h"
 #include "lib/hash.h"
 #include "lib/alloca.h"
 #include "lib/flowspec.h"
@@ -717,7 +718,7 @@ rte_cow_rta(rte *r, linpool *lp)
   return r;
 }
 
-static int				/* Actually better or at least as good as */
+int					/* Actually better or at least as good as */
 rte_better(rte *new, rte *old)
 {
   int (*better)(rte *, rte *);
@@ -1339,6 +1340,9 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
   rte *old_best = net->routes;
   rte *old = NULL;
   rte **k;
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  uint scanned = 0;
+#endif
 
   k = &net->routes;			/* Find and remove original route from the same protocol */
   while (old = *k)
@@ -1380,12 +1384,19 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
 	      rte_free_quick(new);
 	      return;
 	    }
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+	  if (table->path_index)
+	    path_index_remove(table, net, scanned);
+#endif
 	  *k = old->next;
 	  table->rt_count--;
 	  break;
 	}
       k = &old->next;
       before_old = old;
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+      scanned++;
+#endif
     }
 
   /* Save the last accessed position */
@@ -1497,9 +1508,19 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
 	  else
 	    k = &net->routes;
 
-	  for (; *k; k=&(*k)->next)
-	    if (rte_better(new, *k))
-	      break;
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+	  struct path_position position = {
+	    .scanned = old ? 0 : scanned,
+	    .start = (k == &net->routes) ? 0 : scanned,
+	  };
+	  rte **indexed = path_index_insert(table, net, new, position);
+	  if (indexed)
+	    k = indexed;
+	  else
+#endif
+	    for (; *k; k=&(*k)->next)
+	      if (rte_better(new, *k))
+		break;
 
 	  new->next = *k;
 	  *k = new;
@@ -2936,6 +2957,10 @@ rt_next_hop_update_net(rtable *tab, net *n)
 
     if (new)
       {
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+	if (tab->path_index)
+	  path_index_forget(tab, n);
+#endif
 	*k = new;
 
 	rte_trace_in(D_ROUTES, new->sender, new, "updated");
