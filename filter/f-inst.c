@@ -584,7 +584,7 @@
   INST(FI_PATH_FOR_NEXT, 3, 0) {
     NEVER_CONSTANT;
     ARG(1, T_PATH);
-    if (as_path_walk(v1.val.ad, &v2.val.i, &v3.val.i))
+    if (f_path_walk(fs, v1.val.ad, &v2.val.i, &v3.val.i))
       LINE(2,0);
 
     METHOD_CONSTRUCTOR("!for_next");
@@ -1012,7 +1012,7 @@
 
   /* Get length of */
   METHOD_R(T_NET, len, T_INT, i, net_pxlen(v1.val.net));
-  METHOD_R(T_PATH, len, T_INT, i, as_path_getlen(v1.val.ad));
+  METHOD_R(T_PATH, len, T_INT, i, FID_HIC(,f_path_length(fs, v1.val.ad),as_path_getlen(v1.val.ad)));
   METHOD_R(T_CLIST, len, T_INT, i, int_set_get_size(v1.val.ad));
   METHOD_R(T_ECLIST, len, T_INT, i, ec_set_get_size(v1.val.ad));
   METHOD_R(T_LCLIST, len, T_INT, i, lc_set_get_size(v1.val.ad));
@@ -1239,13 +1239,16 @@
   ]]);
 
   /* Get first ASN from AS PATH */
-  METHOD_R(T_PATH, first, T_INT, i, ({ u32 as = 0; as_path_get_first(v1.val.ad, &as); as; }));
+  METHOD_R(T_PATH, first, T_INT, i, FID_HIC(,f_path_first(fs, v1.val.ad),
+    ({ u32 as = 0; as_path_get_first(v1.val.ad, &as); as; })));
 
   /* Get last ASN from AS PATH */
-  METHOD_R(T_PATH, last, T_INT, i, ({ u32 as = 0; as_path_get_last(v1.val.ad, &as); as; }));
+  METHOD_R(T_PATH, last, T_INT, i, FID_HIC(,f_path_last(fs, v1.val.ad),
+    ({ u32 as = 0; as_path_get_last(v1.val.ad, &as); as; })));
 
   /* Get last ASN from non-aggregated part of AS PATH */
-  METHOD_R(T_PATH, last_nonaggregated, T_INT, i, as_path_get_last_nonaggregated(v1.val.ad));
+  METHOD_R(T_PATH, last_nonaggregated, T_INT, i, FID_HIC(,f_path_nonaggregated(fs, v1.val.ad),
+    as_path_get_last_nonaggregated(v1.val.ad)));
 
   /* Get ASN part from the standard community ASN */
   METHOD_R(T_PAIR, asn, T_INT, i, v1.val.i >> 16);
@@ -1721,8 +1724,7 @@
     if (!e || ((e->type & EAF_TYPE_MASK) != EAF_TYPE_AS_PATH))
       runtime("Missing AS_PATH attribute");
 
-    u32 as = 0;
-    as_path_get_last(e->u.ptr, &as);
+    u32 as = f_path_last(fs, e->u.ptr);
 
     if (!table)
       runtime("Missing ROA table");

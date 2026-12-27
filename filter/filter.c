@@ -44,6 +44,7 @@
 #include "filter/f-inst.h"
 #include "filter/compiler.h"
 #include "filter/data.h"
+#include "filter/path_cache.h"
 
 
 /* Exception bits */
@@ -87,6 +88,9 @@ struct filter_state {
   struct ea_list *pending;
   const adata *bloom_data;
   u64 bloom;
+#ifdef CONFIG_FAST_HELPERS
+  struct f_path_cache path;
+#endif
 
   /* Linpool for adata allocation */
   struct linpool *pool;
@@ -103,10 +107,88 @@ struct filter_state {
 
 _Thread_local static struct filter_stack filter_stack;
 
-static inline int
-f_in_range(const struct filter_state *state, const struct f_val *key, const struct f_val *set)
+static inline uint
+f_path_length(struct filter_state *state UNUSED, const adata *path)
 {
 #ifdef CONFIG_FAST_HELPERS
+  return f_path_summary(&state->path, path)->length;
+#else
+  return as_path_getlen(path);
+#endif
+}
+
+static inline u32
+f_path_first(struct filter_state *state UNUSED, const adata *path)
+{
+#ifdef CONFIG_FAST_HELPERS
+  if (state->path.source == path && state->path.decoded &&
+      path->data[0] == AS_PATH_SEQUENCE && path->data[1])
+    return int_set_get_data(state->path.numbers)[0];
+#endif
+  u32 asn = 0;
+  as_path_get_first(path, &asn);
+  return asn;
+}
+
+static inline u32
+f_path_last(struct filter_state *state UNUSED, const adata *path)
+{
+#ifdef CONFIG_FAST_HELPERS
+  return f_path_summary(&state->path, path)->last;
+#else
+  u32 asn = 0;
+  as_path_get_last(path, &asn);
+  return asn;
+#endif
+}
+
+static inline u32
+f_path_nonaggregated(struct filter_state *state UNUSED, const adata *path)
+{
+#ifdef CONFIG_FAST_HELPERS
+  return f_path_summary(&state->path, path)->nonaggregated;
+#else
+  return as_path_get_last_nonaggregated(path);
+#endif
+}
+
+static inline int
+f_path_walk(struct filter_state *state, const adata *path, uint *pos, uint *value)
+{
+#ifdef CONFIG_FAST_HELPERS
+  if (path && path->length && path->length <= AS_PATH_MAXLEN)
+  {
+    f_path_summary(&state->path, path);
+    return int_set_walk(f_path_numbers(&state->path, state->pool), pos, value);
+  }
+#else
+  (void) state;
+#endif
+  return as_path_walk(path, pos, value);
+}
+
+static inline int
+f_in_range(struct filter_state *state, const struct f_val *key, const struct f_val *set)
+{
+#ifdef CONFIG_FAST_HELPERS
+  if (key->type == T_INT && set->type == T_PATH &&
+      set->val.ad->length <= AS_PATH_MAXLEN)
+  {
+    if (state->path.source == set->val.ad)
+      return int_set_contains(f_path_numbers(&state->path, state->pool), key->val.i);
+    f_path_summary(&state->path, set->val.ad);
+  }
+
+  if (key->type == T_PATH && set->type == T_PATH_MASK &&
+      state->path.source == key->val.ad && !state->path.has_set &&
+      key->val.ad->length <= AS_PATH_MAXLEN)
+  {
+    const struct f_path_mask *mask = set->val.path_mask;
+    if (mask->len == 3 && mask->item[0].kind == PM_ASTERISK &&
+        mask->item[1].kind == PM_ASN && mask->item[2].kind == PM_ASTERISK)
+      return int_set_contains(f_path_numbers(&state->path, state->pool), mask->item[1].asn);
+  }
+
   if (state->bloom && (set->type == T_CLIST || set->type == T_LCLIST) &&
       set->val.ad == state->bloom_data)
   {
