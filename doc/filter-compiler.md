@@ -137,7 +137,13 @@ python3 -B test/perf/test_differential.py
 python3 -B test/perf/differential.py --ref "$REF" --new "$COMPAT" --suite ip4 ip6 --routes 5000 --mode strict --out "$OUT/strict"
 python3 -B test/perf/differential.py --ref "$REF" --new "$PWD/bird" --suite ip4 ip6 --routes 5000 --mode optimized --out "$OUT/optimized"
 python3 -B test/perf/measure.py --ref "$REF" --new "$PWD/bird" --rust ../BIRD2-Rust/target/release/bird --bird3 ../bird3/bird --out "$OUT/filters" --repeat 3 --select filters
+python3 -B test/perf/flamegraph.py --ref "$REF" --new "$PWD/bird" --out "$OUT/profile" --phase 2 -- --routes 50000 --rounds 15 "AS sets"
 ```
+
+The profiler uses the suite's PERF_RECORD hook and Linux perf. Each worker
+produces a separate user-space DWARF recording. The SVG files show the
+sampled stacks for one phase. Profiled runs are excluded from timing
+comparisons.
 
 Strict replay compares UPDATE bytes. Optimized replay compares decoded
 events. Both check route snapshots. Keep the raw output and inspect
