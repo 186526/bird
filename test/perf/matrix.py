@@ -21,7 +21,6 @@ PHASES = ("config_load", "idle", "igp_shapes", "kernel_table", "monitoring_load"
           "vpn_table")
 SHARED = {"--only": "meter.py"}
 PROGRAM_OPTIONS = {"--ref", "--new", "--ref-libs", "--only", "--repeat"}
-LOAD_LIST = re.compile(r"^LOADS\s*=\s*\((.*?)\)\s*$", re.M | re.S)
 
 
 def files(suite):
@@ -29,10 +28,10 @@ def files(suite):
     return [name for name in SCRIPTS if os.path.isfile(os.path.join(suite, name + ".py"))]
 
 
-def options(text):
+def options(tree):
     """The program options of the parser in a source."""
     found = set()
-    for node in ast.walk(ast.parse(text)):
+    for node in ast.walk(tree):
         if (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
                 and node.args[0].value in PROGRAM_OPTIONS):
             found.add(node.args[0].value)
@@ -47,15 +46,19 @@ class Load:
         with open(os.path.join(suite, name + ".py")) as f:
             self.text = f.read()
         self.family = "bgp_table" if name in BGP else "phases" if name in PHASES else "meter"
-        self.options = options(self.text) | self.shared(suite)
-        self.loads = self.listed()
+        tree = ast.parse(self.text, filename=name + ".py")
+        self.options = options(tree) | self.shared(suite)
+        self.loads = self.listed(tree)
+        # Grouped scripts share their daemon across a set of predicates. Keep
+        # that default, but permit an explicit LOAD:RUN to select one predicate.
+        self.selectable = self.loads or self.grouped(tree)
 
     def shared(self, suite):
         """Options which the meter entrance adds to this script."""
         found = set()
         for option, module in SHARED.items():
             if self.family == "meter" and re.search(rf"from {module[:-3]} import .*\bmain\b", self.text):
-                if option in options(Path(suite, module).read_text()):
+                if option in options(ast.parse(Path(suite, module).read_text())):
                     found.add(option)
         return found
 
@@ -65,15 +68,34 @@ class Load:
         return {name: int(value.replace("_", "")) for name, value in re.findall(r"([a-z_]+)=(\d[\d_]*)",
                                                                                  found.group(1) if found else "")}
 
-    def listed(self):
-        """The loads which run without an argument, in their order."""
-        defined = set(re.findall(r"^def ([a-z][a-z0-9_]*)\(", self.text, re.M))
-        found = []
-        for match in LOAD_LIST.finditer(self.text):
-            for word in re.findall(r"[a-z][a-z0-9_]*", match.group(1)):
-                if word in defined and word not in found:
-                    found.append(word)
-        return found
+    @staticmethod
+    def listed(tree):
+        """Phase functions are registered in LOADS in execution order."""
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "LOADS"
+                                                    for target in node.targets):
+                return [entry.id for entry in node.value.elts]
+        return []
+
+    def grouped(self, tree):
+        """Read the positional names accepted by the other suite parsers."""
+        if self.name == "bgp_shapes":
+            return [node.name[6:] for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name.startswith("shape_")]
+        if self.name == "monitoring":
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.For) and isinstance(node.target, ast.Name)
+                        and node.target.id == "test" and isinstance(node.iter, ast.Tuple)):
+                    return [entry.id for entry in node.iter.elts]
+        if self.name in ("filters", "filter_shapes"):
+            for node in tree.body:
+                if (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                        and node.targets[0].id == "TESTS"):
+                    names = [key.value for key in node.value.keys]
+                    if self.name == "filters":
+                        names.append("filter of a pipe")
+                    return names
+        return []
 
 
 def arguments_for(load, name, impl, extra, repeat):
@@ -83,4 +105,4 @@ def arguments_for(load, name, impl, extra, repeat):
         args += ["--only", impl]
     if repeat is not None and "--repeat" in load.options:
         args += ["--repeat", str(repeat)]
-    return args + ([name] if name and name in load.loads else [])
+    return args + ([name] if name and name in load.selectable else [])

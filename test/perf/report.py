@@ -51,13 +51,20 @@ def round_values(samples):
 
 
 def run_medians(rounds, phase):
-    """A phase's median: rounds, then passes."""
-    passes = {}
+    """Summarize independent passes; MAD has the same physical unit as the median."""
+    passes = []
     for pass_no in sorted({key[0] for key in rounds}):
         found = [round_values(by_phase[phase]) for (p, _round), by_phase in rounds.items() if p == pass_no and phase in by_phase]
         if found:
-            passes[pass_no] = {name: median([row[name] for row in found]) for name in names_of(found)}
-    return {name: median([row.get(name) for row in passes.values()]) for name in names_of(passes.values())} if passes else {}
+            passes.append({name: median(row.get(name) for row in found) for name in names_of(found)})
+    if not passes:
+        return {}
+    result = {name: median(row.get(name) for row in passes) for name in names_of(passes)}
+    for unit in UNITS:
+        values = [row[unit] for row in passes if row[unit] is not None]
+        result[unit + "_passes"] = len(values)
+        result[unit + "_mad"] = median(abs(value - result[unit]) for value in values) if len(values) > 1 else None
+    return result
 
 
 def names_of(rows):
@@ -78,27 +85,27 @@ def ratio(value, base):
     return value / base if value is not None and base else None
 
 
-def phase_rows(load, programs):
+def phase_rows(load, programs, expected=()):
     """Medians and ratios of the phases of a load, and its missing rounds."""
-    present = [name for name in ORDER if name in programs]
+    present = [name for name in ORDER if name in programs or name in expected]
     phases = sorted({phase for found in programs.values() for by_phase in found.values() for phase in by_phase})
     rounds = sorted({key for found in programs.values() for key in found})
     table, missing = [], []
     for phase in phases:
-        medians = {name: run_medians(programs[name], phase) for name in present}
+        medians = {name: run_medians(programs.get(name, {}), phase) for name in present}
         found = ratios(medians, present)
         for name in present:
-            if not any(value is not None for value in medians[name].values()):
+            if not medians[name]:
                 continue
             table.append({"load": load, "phase": phase[1], "phase_no": phase[0], "impl": name, **medians[name],
                           **{f"ratio_{name}_{base}_{unit}": found[f"{name}/{base}"][unit]
                              for base in present if base != name for unit in UNITS}})
         for key in rounds:
-            seen = any(phase in programs[name].get(key, {}) for name in present)
+            seen = any(phase in by_round.get(key, {}) for by_round in programs.values())
             if seen:
                 missing.extend({"load": load, "phase": phase[1], "phase_no": phase[0], "pass": key[0],
                                 "round": key[1], "impl": name}
-                               for name in present if phase not in programs[name].get(key, {}))
+                               for name in present if phase not in programs.get(name, {}).get(key, {}))
     return table, missing
 
 
@@ -115,14 +122,15 @@ def make(root, environment, samples, failures):
     root = Path(root)
     phases, missing = [], []
     for load, programs in sorted(group(samples).items()):
-        rows, gaps = phase_rows(load, programs)
+        rows, gaps = phase_rows(load, programs, environment.get("programs", {}))
         phases.extend(rows)
         missing.extend(gaps)
     extras = [name for row in phases for name in row if name not in UNITS and not name.startswith("ratio_")
               and name not in ("load", "phase", "phase_no", "impl")]
     ratio_fields = [f"ratio_{name}_{base}_{unit}" for name in ORDER for base in ORDER if base != name for unit in UNITS]
-    write_csv(root / "samples.csv", samples,
-              ["load", "phase", "phase_no", "impl", "pass", "round", "seconds", *UNITS])
+    raw = ({**sample, "extra": json.dumps(sample.get("extra", {}), ensure_ascii=False)} for sample in samples)
+    write_csv(root / "samples.csv", raw,
+              ["load", "phase", "phase_no", "impl", "pass", "round", "seconds", *UNITS, "extra"])
     write_csv(root / "phases.csv", phases,
               ["load", "phase", "phase_no", "impl", *UNITS, *dict.fromkeys(extras), *ratio_fields])
     summary = {"environment": environment, "phases": phases, "failures": failures, "missing": missing}

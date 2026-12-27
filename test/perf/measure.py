@@ -82,15 +82,22 @@ class Round:
     def execute(self):
         self.work.mkdir(parents=True)
         env = dict(os.environ, NETLAB_INSIDE="1", PYTHONPATH=os.pathsep.join(filter(None, (os.environ.get("PYTHONPATH"), str(HERE)))))
+        command = self.command()
+        start = time.monotonic()
         with open(self.log, "wb") as out, open(self.work / "stderr.log", "wb") as err:
-            proc = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env,
+            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env,
                                     cwd=self.work, start_new_session=True)
             try:
                 code = proc.wait(timeout=self.run.args.timeout * 60)
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
-                raise RuntimeError(f"timeout after {self.run.args.timeout} minutes: {tail(self.log)}")
+                if isinstance(error, KeyboardInterrupt):
+                    raise
+                raise RuntimeError(f"timeout after {self.run.args.timeout} minutes: {tail(self.log)}") from error
+            finally:
+                runtime = {"command": command, "exit_code": proc.returncode, "seconds": time.monotonic() - start}
+                (self.work / "runtime.json").write_text(json.dumps(runtime, indent=2))
         if code:
             raise RuntimeError(f"the load has failed ({code}): {tail(self.work / 'stderr.log') or tail(self.log)}")
         if not self.samples.is_file():
@@ -122,8 +129,9 @@ class Runner:
             load = self.loads[name]
             wanted = [s.split(":", 1)[1] for s in self.args.select if s.startswith(name + ":")]
             loads = wanted or load.loads or [""]
-            if wanted and not set(wanted) <= set(load.loads):
-                raise SystemExit(f"--select: {name} has no loads: {', '.join(sorted(set(wanted) - set(load.loads)))}")
+            unknown = set(wanted) - set(load.selectable)
+            if unknown:
+                raise SystemExit(f"--select: {name} has no loads: {', '.join(sorted(unknown))}")
             found.append((name, loads))
         return found
 
@@ -181,6 +189,7 @@ class Runner:
             "machine": os.uname().machine,
             "cpus": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else [],
             "suite": str(self.args.suite),
+            "select": self.args.select,
             "repeat": self.args.repeat,
             "timeout": self.args.timeout,
             "options": self.args.options,
