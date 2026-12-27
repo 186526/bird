@@ -53,6 +53,7 @@
 #include "nest/protocol.h"
 #include "lib/hash.h"
 #include "lib/resource.h"
+#include "lib/timer.h"
 
 #define NEIGH_HASH_SIZE 256
 #define NEIGH_HASH_OFFSET 24
@@ -219,7 +220,13 @@ neigh_find(struct proto *p, ip_addr a, struct iface *iface, uint flags)
   WALK_LIST(n, neigh_hash_table[h])	/* Search the cache */
     if ((n->proto == p) && ipa_equal(n->addr, a) && (n->ifreq == iface) &&
 	((n->flags & NEF_ONLINK) == (flags & NEF_ONLINK)))
+    {
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+      /* A protocol may promote a reachability probe to a subscription. */
+      n->flags |= flags & NEF_STICKY;
+#endif
       return n;
+    }
 
   if (flags & NEF_IFACE)
   {
@@ -549,6 +556,43 @@ neigh_prune(void)
       neigh_prune_one(n);
 }
 
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+static int
+neigh_is_probe(const neighbor *entry)
+{
+  /* RIP retains a replay counter in aux even after dropping its state. */
+  if ((entry->flags & (NEF_STICKY | NEF_IFACE)) || entry->data || entry->aux)
+    return 0;
+
+  switch (entry->proto->proto->class)
+  {
+  case PROTOCOL_RIP:
+  case PROTOCOL_OSPF:
+  case PROTOCOL_KERNEL:
+  case PROTOCOL_BABEL:
+  case PROTOCOL_BGP:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static void
+neigh_collect(timer *timer)
+{
+  uint *cursor = timer->data;
+  for (uint step = 0; step < 16; step++)
+  {
+    neighbor *entry;
+    node *next;
+    WALK_LIST_DELSAFE(entry, next, neigh_hash_table[*cursor])
+      if (neigh_is_probe(entry))
+        neigh_free(entry);
+    *cursor = (*cursor + 1) % NEIGH_HASH_SIZE;
+  }
+}
+#endif
+
 /**
  * neigh_init - initialize the neighbor cache.
  * @if_pool: resource pool to be used for neighbor entries.
@@ -565,4 +609,9 @@ neigh_init(pool *if_pool)
     init_list(&neigh_hash_table[i]);
 
   init_list(&sticky_neigh_list);
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  uint *cursor = mb_allocz(if_pool, sizeof(*cursor));
+  timer *collector = tm_new_init(if_pool, neigh_collect, cursor, 1 S, 0);
+  tm_start(collector, 1 S);
+#endif
 }

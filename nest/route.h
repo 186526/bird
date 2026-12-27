@@ -237,6 +237,10 @@ typedef struct network {
 } net;
 
 struct hostcache {
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  struct timer *gc_timer;
+  uint gc_threshold;
+#endif
   slab *slab;				/* Slab holding all hostentries */
   struct hostentry **hash_table;	/* Hash table for hostentries */
   unsigned hash_order, hash_shift;

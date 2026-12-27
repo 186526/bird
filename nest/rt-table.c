@@ -3776,6 +3776,56 @@ hc_delete_hostentry(struct hostcache *hc, pool *p, struct hostentry *he)
     hc_resize(hc, p, hc->hash_order - HC_LO_STEP);
 }
 
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+#define HC_GC_MIN 1024u
+#define HC_GC_STEP 2048u
+
+struct hostcache_gc {
+  rtable *table;
+  uint remaining;
+  uint stale;
+};
+
+static void
+hc_collect(timer *timer)
+{
+  struct hostcache_gc *gc = timer->data;
+  rtable *table = gc->table;
+  struct hostcache *hc = table->hostcache;
+
+  if (!gc->remaining)
+    gc->remaining = hc->hash_items;
+
+  /* Rotate live entries instead of holding a pointer across route changes. */
+  uint count = MIN(gc->remaining, HC_GC_STEP);
+  gc->remaining -= count;
+  while (count--)
+  {
+    struct hostentry *entry = SKIP_BACK(struct hostentry, ln, HEAD(hc->hostentries));
+    if (!entry->uc)
+    {
+      hc_delete_hostentry(hc, table->rp, entry);
+      gc->stale++;
+      continue;
+    }
+    rem_node(&entry->ln);
+    add_tail(&hc->hostentries, &entry->ln);
+  }
+
+  if (gc->remaining)
+    return tm_start(timer, 1 MS);
+
+  /* Extra trie prefixes can only cause redundant notifications. Rebuild
+   * when at least half of the tracked entries have gone away. */
+  if (gc->stale && (gc->stale >= hc->hash_items))
+    rt_schedule_hcu(table);
+
+  hc->gc_threshold = MAX(HC_GC_MIN, 2 * hc->hash_items);
+  if (hc->hash_items)
+    tm_start(timer, 10 S);
+}
+#endif
+
 static void
 rt_init_hostcache(rtable *tab)
 {
@@ -3785,6 +3835,12 @@ rt_init_hostcache(rtable *tab)
   hc->hash_items = 0;
   hc_alloc_table(hc, tab->rp, HC_DEF_ORDER);
   hc->slab = sl_new(tab->rp, sizeof(struct hostentry));
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  struct hostcache_gc *gc = mb_allocz(tab->rp, sizeof(*gc));
+  gc->table = tab;
+  hc->gc_timer = tm_new_init(tab->rp, hc_collect, gc, 0, 0);
+  hc->gc_threshold = HC_GC_MIN;
+#endif
 
   hc->lp = lp_new(tab->rp);
   hc->trie = f_new_trie(hc->lp, 0);
@@ -3942,6 +3998,15 @@ rt_update_hostcache(rtable *tab)
 	rt_schedule_nhu(he->tab);
     }
 
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  struct hostcache_gc *gc = hc->gc_timer->data;
+  gc->remaining = gc->stale = 0;
+  hc->gc_threshold = MAX(HC_GC_MIN, 2 * hc->hash_items);
+  if (hc->hash_items)
+    tm_start(hc->gc_timer, 10 S);
+  else
+    tm_stop(hc->gc_timer);
+#endif
   tab->hcu_scheduled = 0;
 }
 
@@ -3961,6 +4026,12 @@ rt_get_hostentry(rtable *tab, ip_addr a, ip_addr ll, rtable *dep)
       return he;
 
   he = hc_new_hostentry(hc, tab->rp, a, link, dep, k);
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  if (hc->hash_items == hc->gc_threshold)
+    tm_set_min(hc->gc_timer, current_time() + 1 MS);
+  else if (!tm_active(hc->gc_timer))
+    tm_start(hc->gc_timer, 10 S);
+#endif
   he->owner = tab;
   rt_update_hostentry(tab, he);
   return he;
