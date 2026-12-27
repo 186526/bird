@@ -145,9 +145,11 @@ class Runner:
         return 1 if result["failures"] or result["missing"] else 0
 
     def measure(self, file, loads):
+        programs = [name for name in PROGRAMS if name in self.bins]
         for pass_no in range(1, self.args.repeat + 1):
             for number, load in enumerate(loads, 1):
-                for impl in [name for name in PROGRAMS if name in self.bins]:
+                offset = (pass_no + number - 2) % len(programs)
+                for impl in programs[offset:] + programs[:offset]:
                     print(f"{file}{':' + load if load else ''}, {impl}, {pass_no}/{self.args.repeat}", flush=True)
                     start = time.monotonic()
                     try:
