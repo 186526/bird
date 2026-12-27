@@ -307,8 +307,10 @@ l3vpn_reload_routes(struct channel *C)
     break;
 
   case NET_MPLS:
-    channel_request_feeding(p->ip4_channel);
-    channel_request_feeding(p->ip6_channel);
+    if (p->ip4_channel)
+      channel_request_feeding(p->ip4_channel);
+    if (p->ip6_channel)
+      channel_request_feeding(p->ip6_channel);
     break;
   }
 }
