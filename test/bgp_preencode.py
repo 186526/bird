@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Check both IPv4 NEXT_HOP and MP_REACH against real eBGP peers."""
+
+import argparse
+from ipaddress import IPv6Network
+from pathlib import Path
+import sys
+
+
+def prefixes(family):
+    if family == 4:
+        return {f"10.{index // 256}.{index % 256}.0/24" for index in range(1024)}
+    return {str(IPv6Network(f"2001:db8:1:{index:x}::/64")) for index in range(1024)}
+
+
+def config(peer, family):
+    other = 3 - peer
+    addr = "192.0.2." if family == 4 else "2001:db8::"
+    routes = "\n".join(f"route {prefix} blackhole;" for prefix in sorted(prefixes(family)))
+    communities = "\n".join(f"bgp_community.add((64512, {value}));" for value in range(80))
+    return f"""
+router id 192.0.2.{peer};
+filter compiler mode off;
+protocol device {{}}
+protocol static source_routes {{ ipv{family}; {routes if peer == 1 else ''} }}
+protocol bgp session1 {{
+  debug {{ packets }};
+  local {addr}{peer} as 6500{peer};
+  neighbor {addr}{other} as 6500{other};
+  connect delay time 1;
+  connect retry time 2;
+  ipv{family} {{
+    import filter {{
+      if bgp_path.first != 65001 then reject;
+      if bgp_community.len != 80 then reject;
+      if (64512, 79) !~ bgp_community then reject;
+      accept;
+    }};
+    export filter {{
+      if source != RTS_STATIC then reject;
+      {communities}
+      accept;
+    }};
+  }};
+}}
+"""
+
+
+def exercise(lab, family, expect_worker):
+    sender = lab.node(f"tx{family}")
+    receiver = lab.node(f"rx{family}")
+    lab.link(sender, receiver, ("192.0.2.1/24", "192.0.2.2/24"),
+             ("2001:db8::1/64", "2001:db8::2/64"))
+    sender.start("new", config(1, family))
+    receiver.start("new", config(2, family))
+    lab.wait_up(sender, "session1", "Established")
+    expected = prefixes(family)
+
+    def routes():
+        return set(receiver.routes(f"table master{family} protocol session1"))
+
+    lab.wait(lambda: routes() == expected, 10, f"IPv{family} announcements")
+    sender.cli("disable source_routes")
+    lab.wait(lambda: not routes(), 10, f"IPv{family} withdrawals")
+    sender.cli("enable source_routes")
+    lab.wait(lambda: routes() == expected, 10, f"IPv{family} readvertisements")
+    if expect_worker and "Cached pre-encoded UPDATE attributes" not in sender.log():
+        raise RuntimeError(f"IPv{family} background encoder did not supply any UPDATE")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--build", type=Path, default=Path.cwd())
+    suite = Path(__file__).resolve().parents[2] / "BIRD2-Rust/tests/interop"
+    parser.add_argument("--suite", type=Path, default=suite)
+    parser.add_argument("--sync", action="store_true", help="test builds without workers")
+    args = parser.parse_args()
+    sys.path.insert(0, str(args.suite.resolve()))
+    import netlab
+
+    netlab.enter_namespace()
+    lab = netlab.Lab({"new": args.build.resolve() / "bird"})
+    try:
+        for family in (4, 6):
+            exercise(lab, family, not args.sync)
+    finally:
+        lab.close()
+
+
+if __name__ == "__main__":
+    main()

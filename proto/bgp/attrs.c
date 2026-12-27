@@ -20,10 +20,15 @@
 #include "nest/mpls.h"
 #include "conf/conf.h"
 #include "lib/resource.h"
+#include "lib/aux_worker.h"
 #include "lib/string.h"
 #include "lib/unaligned.h"
 
 #include "bgp.h"
+
+#if defined(CONFIG_BGP_OPTIMIZATIONS) && defined(CONFIG_AUX_WORKERS)
+#include <stdatomic.h>
+#endif
 
 /*
  *   UPDATE message error handling
@@ -1640,6 +1645,175 @@ bgp_finish_attrs(struct bgp_parse_state *s, rta *a)
 
 HASH_DEFINE_REHASH_FN(RBH, struct bgp_bucket)
 
+#if defined(CONFIG_BGP_OPTIMIZATIONS) && defined(CONFIG_AUX_WORKERS)
+/* The binding lives in the protocol pool. Only the main loop touches it.
+ * A queued job can outlive both the bucket and the pool. */
+struct bgp_encode_binding {
+  resource resource;
+  struct bgp_encode_job *job;
+  struct bgp_bucket *bucket;
+  struct bgp_proto *proto;
+};
+
+struct bgp_encode_job {
+  struct aux_job task;
+  struct bgp_encode_binding *binding;
+  atomic_int length;
+  uint capacity;
+  int mp_reach;
+  byte *output;
+  ea_list attrs;
+};
+
+static void
+bgp_unbind_encoder(resource *res)
+{
+  struct bgp_encode_binding *binding = (void *) res;
+  binding->job->binding = NULL;
+}
+
+static void
+bgp_dump_encoder(struct dump_request *dreq, resource *res)
+{
+  struct bgp_encode_binding *binding = (void *) res;
+  RDUMP("(%u bytes)\n", (uint) binding->job->task.bytes);
+}
+
+static const struct resclass bgp_encoder_class = {
+  .name = "BGP pre-encoder",
+  .size = sizeof(struct bgp_encode_binding),
+  .free = bgp_unbind_encoder,
+  .dump = bgp_dump_encoder,
+};
+
+static void
+bgp_encode_snapshot(struct aux_job *task)
+{
+  struct bgp_encode_job *job = (void *) task;
+  struct bgp_write_state state = { .as4_session = 1, .mp_reach = job->mp_reach };
+  int length = bgp_encode_attrs(&state, &job->attrs, job->output, job->output + job->capacity);
+  atomic_store_explicit(&job->length, length, memory_order_release);
+}
+
+/* TX often runs before the worker completion pipe is polled. Publish the
+ * ready answer immediately in that case, without waiting for the worker. */
+static void
+bgp_publish_encoded(struct bgp_encode_job *job)
+{
+  struct bgp_encode_binding *binding = job->binding;
+  struct bgp_bucket *bucket = binding->bucket;
+  struct bgp_proto *p = binding->proto;
+  int length = atomic_load_explicit(&job->length, memory_order_acquire);
+  if ((length <= 0) || bucket->encoded)
+    return;
+
+  bucket->encoded = mb_alloc(p->p.pool, length);
+  memcpy(bucket->encoded, job->output, length);
+  bucket->encoded_len = length;
+  BGP_TRACE(D_PACKETS, "Cached pre-encoded UPDATE attributes (%u bytes)", bucket->encoded_len);
+}
+
+static void
+bgp_finish_encoding(struct aux_job *task)
+{
+  struct bgp_encode_job *job = (void *) task;
+  if (job->binding)
+  {
+    bgp_publish_encoded(job);
+    job->binding->bucket->encode_job = NULL;
+    rfree(job->binding);
+  }
+  free(job);
+}
+
+static void
+bgp_preencode(struct bgp_channel *channel, struct bgp_bucket *bucket, uint size)
+{
+  struct bgp_proto *p = (void *) channel->c.proto;
+  /* Small attributes cost less to encode inline. Legacy AS_PATH conversion
+   * uses tmp_linpool and MPLS needs additional per-packet state. */
+  if ((size < 256) || (size > BGP_MAX_EXT_MSG_LENGTH) || !p->as4_session || channel->desc->mpls)
+    return;
+
+  int mp = (channel->afi != BGP_AF_IPV4) || channel->ext_next_hop;
+  uint capacity = MIN(size, bgp_max_packet_length(p->conn) - 1024 - (mp ? 0 : 4));
+  size_t bytes = offsetof(struct bgp_encode_job, attrs) + size + capacity;
+  struct bgp_encode_job *job = malloc(bytes);
+  if (!job)
+    return;
+
+  job->task = (struct aux_job) { .work = bgp_encode_snapshot, .finish = bgp_finish_encoding, .bytes = bytes };
+  atomic_init(&job->length, 0);
+  job->capacity = capacity;
+  job->mp_reach = mp;
+  job->output = (byte *) &job->attrs + size;
+  memcpy(&job->attrs, bucket->eattrs, size);
+  job->attrs.next = NULL;
+  for (uint index = 0; index < job->attrs.count; index++)
+  {
+    eattr *attr = &job->attrs.attrs[index];
+    if (!(attr->type & EAF_EMBEDDED))
+    {
+      size_t offset = (const byte *) attr->u.ptr - (const byte *) bucket->eattrs;
+      attr->u.ptr = (const adata *) ((byte *) &job->attrs + offset);
+    }
+  }
+
+  if (!aux_submit(&job->task))
+    return free(job);
+
+  job->binding = ralloc(channel->pool, &bgp_encoder_class);
+  job->binding->job = job;
+  job->binding->bucket = bucket;
+  job->binding->proto = p;
+  bucket->encode_job = job;
+}
+#endif
+
+static void
+bgp_dispose_bucket(struct bgp_bucket *bucket)
+{
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+#ifdef CONFIG_AUX_WORKERS
+  if (bucket->encode_job)
+    rfree(bucket->encode_job->binding);
+#endif
+  mb_free(bucket->encoded);
+#endif
+  mb_free(bucket);
+}
+
+int
+bgp_encode_bucket(struct bgp_write_state *s, struct bgp_bucket *bucket, byte *buf, byte *end)
+{
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  if (!s->sham && !s->mpls)
+  {
+#ifdef CONFIG_AUX_WORKERS
+    if (!bucket->encoded && bucket->encode_job)
+      bgp_publish_encoded(bucket->encode_job);
+#endif
+    if (bucket->encoded)
+    {
+      if (bucket->encoded_len > end - buf) return -1;
+      if (s->mp_reach) s->mp_next_hop = bgp_find_attr(bucket->eattrs, BA_NEXT_HOP);
+      memcpy(buf, bucket->encoded, bucket->encoded_len);
+      return bucket->encoded_len;
+    }
+  }
+#endif
+  int len = bgp_encode_attrs(s, bucket->eattrs, buf, end);
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  if (!s->sham && !s->mpls && len > 0 && HEAD(bucket->prefixes) != TAIL(bucket->prefixes))
+  {
+    bucket->encoded_len = len;
+    bucket->encoded = mb_alloc(s->channel->pool, len);
+    memcpy(bucket->encoded, buf, len);
+  }
+#endif
+  return len;
+}
+
 void
 bgp_init_bucket_table(struct bgp_channel *c)
 {
@@ -1658,10 +1832,7 @@ bgp_free_bucket_table(struct bgp_channel *c)
   WALK_LIST_FIRST(b, c->bucket_queue)
   {
     rem_node(&b->send_node);
-#ifdef CONFIG_BGP_OPTIMIZATIONS
-    mb_free(b->encoded);
-#endif
-    mb_free(b);
+    bgp_dispose_bucket(b);
   }
 
   mb_free(c->withdraw_bucket);
@@ -1722,6 +1893,9 @@ bgp_get_bucket(struct bgp_channel *c, ea_list *new)
   /* Insert the bucket to send queue and bucket hash */
   add_tail(&c->bucket_queue, &b->send_node);
   HASH_INSERT2(c->bucket_hash, RBH, c->pool, b);
+#if defined(CONFIG_BGP_OPTIMIZATIONS) && defined(CONFIG_AUX_WORKERS)
+  bgp_preencode(c, b, size - sizeof(*b));
+#endif
 
   return b;
 }
@@ -1743,10 +1917,7 @@ bgp_free_bucket(struct bgp_channel *c, struct bgp_bucket *b)
 {
   rem_node(&b->send_node);
   HASH_REMOVE2(c->bucket_hash, RBH, c->pool, b);
-#ifdef CONFIG_BGP_OPTIMIZATIONS
-  mb_free(b->encoded);
-#endif
-  mb_free(b);
+  bgp_dispose_bucket(b);
 }
 
 void

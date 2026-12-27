@@ -357,6 +357,9 @@ struct bgp_conn {
   timer *keepalive_timer;
   timer *send_hold_timer;
   event *tx_ev;
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  event *rx_ev;
+#endif
   u32 packets_to_send;			/* Bitmap of packet types to be sent */
   u32 channels_to_send;			/* Bitmap of channels with packets to be sent */
   u8 last_channel;			/* Channel used last time for TX */
@@ -484,6 +487,7 @@ struct bgp_bucket {
   list prefixes;			/* Prefixes in this bucket (struct bgp_prefix) */
   u32 hash;				/* Hash over extended attributes */
 #ifdef CONFIG_BGP_OPTIMIZATIONS
+  struct bgp_encode_job *encode_job;
   byte *encoded;
   u16 encoded_len;
   byte burst;
@@ -704,6 +708,7 @@ int bgp_encode_mp_reach_mrt(struct bgp_write_state *s, eattr *a, byte *buf, uint
 
 const char * bgp_attr_name(uint code);
 int bgp_encode_attrs(struct bgp_write_state *s, ea_list *attrs, byte *buf, byte *end);
+int bgp_encode_bucket(struct bgp_write_state *s, struct bgp_bucket *bucket, byte *buf, byte *end);
 ea_list * bgp_decode_attrs(struct bgp_parse_state *s, byte *data, uint len);
 void bgp_finish_attrs(struct bgp_parse_state *s, rta *a);
 
@@ -782,6 +787,9 @@ const struct bgp_af_caps *bgp_find_af_caps(struct bgp_caps *caps, u32 afi);
 void bgp_schedule_packet(struct bgp_conn *conn, struct bgp_channel *c, int type);
 void bgp_kick_tx(void *vconn);
 void bgp_tx(struct birdsock *sk);
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+void bgp_resume_rx(void *data);
+#endif
 int bgp_rx(struct birdsock *sk, uint size);
 const char * bgp_error_dsc(unsigned code, unsigned subcode);
 void bgp_log_error(struct bgp_proto *p, u8 class, char *msg, unsigned code, unsigned subcode, byte *data, unsigned len);

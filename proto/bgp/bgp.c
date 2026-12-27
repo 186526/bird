@@ -965,6 +965,10 @@ bgp_close_conn(struct bgp_conn *conn)
   conn->send_hold_timer = NULL;
   rfree(conn->tx_ev);
   conn->tx_ev = NULL;
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  rfree(conn->rx_ev);
+  conn->rx_ev = NULL;
+#endif
   rfree(conn->sk);
   conn->sk = NULL;
 
@@ -1779,6 +1783,9 @@ bgp_setup_conn(struct bgp_proto *p, struct bgp_conn *conn)
   conn->send_hold_timer = tm_new_init(p->p.pool, bgp_send_hold_timeout, conn, 0, 0);
 
   conn->tx_ev = ev_new_init(p->p.pool, bgp_kick_tx, conn);
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  conn->rx_ev = ev_new_init(p->p.pool, bgp_resume_rx, conn);
+#endif
 }
 
 static void

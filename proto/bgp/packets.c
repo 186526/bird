@@ -2947,32 +2947,6 @@ bgp_update_next_hop(struct bgp_export_state *s, eattr *a, ea_list **to)
 
 #define MAX_ATTRS_LENGTH (end-buf+BGP_HEADER_LENGTH - 1024)
 
-static int
-bgp_encode_bucket(struct bgp_write_state *s, struct bgp_bucket *bucket, byte *buf, byte *end)
-{
-#ifdef CONFIG_BGP_OPTIMIZATIONS
-  /* Session capabilities and the export list are fixed during bucket lifetime.
-   * MP_REACH next hops and MPLS labels are consumed separately by NLRI encoders. */
-  if (!s->sham && !s->mpls && bucket->encoded)
-  {
-    if (bucket->encoded_len > end - buf) return -1;
-    if (s->mp_reach) s->mp_next_hop = bgp_find_attr(bucket->eattrs, BA_NEXT_HOP);
-    memcpy(buf, bucket->encoded, bucket->encoded_len);
-    return bucket->encoded_len;
-  }
-#endif
-  int len = bgp_encode_attrs(s, bucket->eattrs, buf, end);
-#ifdef CONFIG_BGP_OPTIMIZATIONS
-  if (!s->sham && !s->mpls && len > 0 && HEAD(bucket->prefixes) != TAIL(bucket->prefixes))
-  {
-    bucket->encoded_len = len;
-    bucket->encoded = mb_alloc(s->channel->pool, len);
-    memcpy(bucket->encoded, buf, len);
-  }
-#endif
-  return len;
-}
-
 static byte *
 bgp_create_ip_reach(struct bgp_write_state *s, struct bgp_bucket *buck, byte *buf, byte *end)
 {
@@ -3851,7 +3825,7 @@ bgp_drain_tx(struct bgp_conn *conn)
   while (--max && (bgp_fire_tx(conn) > 0))
   {
 #ifdef CONFIG_BGP_OPTIMIZATIONS
-    if (!(max & 15) && current_time_now() >= deadline)
+    if (current_time_now() >= deadline)
     {
       max = 0;
       break;
@@ -4121,6 +4095,20 @@ bgp_rx_packet(struct bgp_conn *conn, byte *pkt, uint len)
   }
 }
 
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+void
+bgp_resume_rx(void *data)
+{
+  struct bgp_conn *conn = data;
+  if (conn->state != BS_ESTABLISHED)
+    return;
+
+  sock *sk = conn->sk;
+  sk->rx_hook = bgp_rx;
+  bgp_rx(sk, sk->rpos - sk->rbuf);
+}
+#endif
+
 /**
  * bgp_rx - handle received data
  * @sk: socket
@@ -4139,6 +4127,9 @@ bgp_rx(sock *sk, uint size)
   byte *pkt_start = sk->rbuf;
   byte *end = pkt_start + size;
   uint i, len;
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  btime deadline = current_time_now() + 10 MS_;
+#endif
 
   DBG("BGP: RX hook: Got %d bytes\n", size);
   while (end >= pkt_start + BGP_HEADER_LENGTH)
@@ -4161,6 +4152,18 @@ bgp_rx(sock *sk, uint size)
 	break;
       bgp_rx_packet(conn, pkt_start, len);
       pkt_start += len;
+      if (conn->sk != sk)
+        return 0;
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+      /* Drain complete buffered messages even if the sender goes idle. */
+      if ((conn->state == BS_ESTABLISHED) && (sk->rx_hook == bgp_rx) &&
+          (end - pkt_start >= BGP_HEADER_LENGTH) && (current_time_now() >= deadline))
+      {
+        sk->rx_hook = NULL;
+        ev_schedule_work(conn->rx_ev);
+        break;
+      }
+#endif
     }
   if (pkt_start != sk->rbuf)
     {
