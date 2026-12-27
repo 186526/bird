@@ -74,8 +74,8 @@ static_announce_rte(struct static_proto *p, struct static_route *r)
 	continue;
 
       struct nexthop *nh = allocz(NEXTHOP_MAX_SIZE);
-      nh->gw = r2->via;
-      nh->iface = r2->neigh->iface;
+      nh->gw = r2->hop->via;
+      nh->iface = r2->hop->neigh->iface;
       nh->flags = r2->onlink ? RNF_ONLINK : 0;
       nh->weight = r2->weight;
       if (r2->mls)
@@ -95,8 +95,8 @@ static_announce_rte(struct static_proto *p, struct static_route *r)
 
   if (r->dest == RTDX_RECURSIVE)
   {
-    rtable *tab = ipa_is_ip4(r->via) ? p->igp_table_ip4 : p->igp_table_ip6;
-    rta_set_recursive_next_hop(p->p.main_channel->table, a, tab, r->via, IPA_NONE, r->mls);
+    rtable *tab = ipa_is_ip4(r->hop->via) ? p->igp_table_ip4 : p->igp_table_ip6;
+    rta_set_recursive_next_hop(p->p.main_channel->table, a, tab, r->hop->via, IPA_NONE, r->mls);
   }
 
   if (r->net->type == NET_ASPA)
@@ -264,21 +264,21 @@ static_update_bfd(struct static_proto *p, struct static_route *r)
 {
   /* The @r is a RTD_UNICAST next hop, may be a dummy node */
 
-  struct neighbor *nb = r->neigh;
+  struct neighbor *nb = r->hop->neigh;
   int bfd_up = (nb->scope > 0) && r->use_bfd;
 
-  if (bfd_up && !r->bfd_req)
+  if (bfd_up && !r->hop->bfd_req)
   {
     // ip_addr local = ipa_nonzero(r->local) ? r->local : nb->ifa->ip;
-    r->bfd_req = bfd_request_session(p->p.pool, r->via, nb->ifa->ip,
+    r->hop->bfd_req = bfd_request_session(p->p.pool, r->hop->via, nb->ifa->ip,
 				     nb->iface, p->p.vrf,
 				     static_bfd_notify, r, NULL);
   }
 
-  if (!bfd_up && r->bfd_req)
+  if (!bfd_up && r->hop->bfd_req)
   {
-    rfree(r->bfd_req);
-    r->bfd_req = NULL;
+    rfree(r->hop->bfd_req);
+    r->hop->bfd_req = NULL;
   }
 }
 
@@ -290,13 +290,13 @@ static_decide(struct static_proto *p, struct static_route *r)
   struct static_config *cf = (void *) p->p.cf;
   uint old_active = r->active;
 
-  if (r->neigh->scope < 0)
+  if (r->hop->neigh->scope < 0)
     goto fail;
 
-  if (cf->check_link && !(r->neigh->iface->flags & IF_LINK_UP))
+  if (cf->check_link && !(r->hop->neigh->iface->flags & IF_LINK_UP))
     goto fail;
 
-  if (r->bfd_req && (r->bfd_req->state != BFD_STATE_UP))
+  if (r->hop->bfd_req && (r->hop->bfd_req->state != BFD_STATE_UP))
     goto fail;
 
   r->active = 1;
@@ -317,20 +317,20 @@ static_add_rte(struct static_proto *p, struct static_route *r)
 
     for (r2 = r; r2; r2 = r2->mp_next)
     {
-      n = neigh_find(&p->p, r2->via, r2->iface, NEF_STICKY |
+      n = neigh_find(&p->p, r2->hop->via, r2->hop->iface, NEF_STICKY |
 		     (r2->onlink ? NEF_ONLINK : 0) |
 		     /* Hack for VXLAN forwarding entries */
 		     ((p->p.net_type == NET_ETH) ? NEF_ONLINK : 0) |
-		     (ipa_zero(r2->via) ? NEF_IFACE : 0));
+		     (ipa_zero(r2->hop->via) ? NEF_IFACE : 0));
 
       if (!n)
       {
-	log(L_WARN "Invalid next hop %I of static route %N", r2->via, r2->net);
+	log(L_WARN "Invalid next hop %I of static route %N", r2->hop->via, r2->net);
 	continue;
       }
 
-      r2->neigh = n;
-      r2->chain = n->data;
+      r2->hop->neigh = n;
+      r2->hop->chain = n->data;
       n->data = r2;
 
       static_update_bfd(p, r2);
@@ -348,14 +348,17 @@ static_reset_rte(struct static_proto *p UNUSED, struct static_route *r)
 
   for (r2 = r; r2; r2 = r2->mp_next)
   {
-    r2->neigh = NULL;
-    r2->chain = NULL;
-
     r2->state = 0;
+    if (!r2->hop)
+      continue;
+
+    r2->hop->neigh = NULL;
+    r2->hop->chain = NULL;
+
     r2->active = 0;
 
-    rfree(r2->bfd_req);
-    r2->bfd_req = NULL;
+    rfree(r2->hop->bfd_req);
+    r2->hop->bfd_req = NULL;
   }
 }
 
@@ -383,8 +386,8 @@ static_same_dest(struct static_route *x, struct static_route *y)
   case RTD_UNICAST:
     for (; x && y; x = x->mp_next, y = y->mp_next)
     {
-      if (!ipa_equal(x->via, y->via) ||
-	  (x->iface != y->iface) ||
+      if (!ipa_equal(x->hop->via, y->hop->via) ||
+	  (x->hop->iface != y->hop->iface) ||
 	  (x->onlink != y->onlink) ||
 	  (x->weight != y->weight) ||
 	  (x->use_bfd != y->use_bfd) ||
@@ -402,7 +405,7 @@ static_same_dest(struct static_route *x, struct static_route *y)
     return !x && !y;
 
   case RTDX_RECURSIVE:
-    if (!ipa_equal(x->via, y->via) ||
+    if (!ipa_equal(x->hop->via, y->hop->via) ||
 	(!x->mls != !y->mls) ||
 	((x->mls) && (y->mls) && (x->mls->len != y->mls->len)))
       return 0;
@@ -448,12 +451,12 @@ static_neigh_notify(struct neighbor *n)
   struct static_route *r;
 
   DBG("Static: neighbor notify for %I: iface %p\n", n->addr, n->iface);
-  for (r = n->data; r; r = r->chain)
+  for (r = n->data; r; r = r->hop->chain)
   {
     static_update_bfd(p, r);
 
     if (static_decide(p, r))
-      static_mark_rte(p, r->mp_head);
+      static_mark_rte(p, r->hop->mp_head);
   }
 }
 
@@ -461,12 +464,12 @@ static void
 static_bfd_notify(struct bfd_request *req)
 {
   struct static_route *r = req->data;
-  struct static_proto *p = (void *) r->neigh->proto;
+  struct static_proto *p = (void *) r->hop->neigh->proto;
 
   // if (req->down) TRACE(D_EVENTS, "BFD session down for nbr %I on %s", XXXX);
 
   if (static_decide(p, r))
-    static_mark_rte(p, r->mp_head);
+    static_mark_rte(p, r->hop->mp_head);
 }
 
 static void
@@ -622,10 +625,10 @@ static_dump_rte(struct dump_request *dreq, struct static_route *r)
 {
   RDUMP("%-1N (%u): ", r->net, r->index);
   if (r->dest == RTD_UNICAST)
-    if (r->iface && ipa_zero(r->via))
-      RDUMP("dev %s\n", r->iface->name);
+    if (r->hop->iface && ipa_zero(r->hop->via))
+      RDUMP("dev %s\n", r->hop->iface->name);
     else
-      RDUMP("via %I%J\n", r->via, r->iface);
+      RDUMP("via %I%J\n", r->hop->via, r->hop->iface);
   else
     RDUMP("rtd %d\n", r->dest);
 }
@@ -711,8 +714,8 @@ static_reconfigure(struct proto *P, struct proto_config *CF)
   /* Reset route lists in neighbor entries */
   WALK_LIST(r, o->routes)
     for (r2 = r; r2; r2 = r2->mp_next)
-      if (r2->neigh)
-	r2->neigh->data = NULL;
+      if (r2->hop && r2->hop->neigh)
+	r2->hop->neigh->data = NULL;
 
   /* Reconfigure initial matching sequence */
   for (or = HEAD(o->routes), nr = HEAD(n->routes);
@@ -798,8 +801,13 @@ static_copy_config(struct proto_config *dest, struct proto_config *src)
       *dnp = dnh;
       dnp = &(dnh->mp_next);
 
-      if (snh->mp_head)
-	dnh->mp_head = drt;
+      if (snh->hop)
+      {
+	dnh->hop = cfg_alloc(sizeof(*dnh->hop));
+	*dnh->hop = *snh->hop;
+	if (snh->hop->mp_head)
+	  dnh->hop->mp_head = drt;
+      }
     }
   }
 }
@@ -826,13 +834,13 @@ static_show_rt(struct static_route *r)
     cli_msg(-1009, "%N", r->net);
     for (r2 = r; r2; r2 = r2->mp_next)
     {
-      if (r2->iface && ipa_zero(r2->via))
-	cli_msg(-1009, "\tdev %s%s", r2->iface->name,
+      if (r2->hop->iface && ipa_zero(r2->hop->via))
+	cli_msg(-1009, "\tdev %s%s", r2->hop->iface->name,
 		r2->active ? "" : " (dormant)");
       else
-	cli_msg(-1009, "\tvia %I%J%s%s%s", r2->via, r2->iface,
+	cli_msg(-1009, "\tvia %I%J%s%s%s", r2->hop->via, r2->hop->iface,
 		r2->onlink ? " onlink" : "",
-		r2->bfd_req ? " (bfd)" : "",
+		r2->hop->bfd_req ? " (bfd)" : "",
 		r2->active ? "" : " (dormant)");
     }
     break;
@@ -846,7 +854,7 @@ static_show_rt(struct static_route *r)
     break;
 
   case RTDX_RECURSIVE:
-    cli_msg(-1009, "%N\trecursive %I", r->net, r->via);
+    cli_msg(-1009, "%N\trecursive %I", r->net, r->hop->via);
     break;
   }
 }

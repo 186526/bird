@@ -48,6 +48,24 @@ static_literal_updates(const struct f_line *line)
 #endif
 
 static struct static_route *
+static_route_new(void)
+{
+  struct static_route *route = cfg_allocz(sizeof(*route));
+#ifndef CONFIG_MEMORY_OPTIMIZATIONS
+  route->hop = cfg_allocz(sizeof(*route->hop));
+#endif
+  return route;
+}
+
+static struct static_nexthop *
+static_hop(struct static_route *route)
+{
+  if (!route->hop)
+    route->hop = cfg_allocz(sizeof(*route->hop));
+  return route->hop;
+}
+
+static struct static_route *
 static_nexthop_new(void)
 {
   struct static_route *nh = this_srt;
@@ -55,13 +73,13 @@ static_nexthop_new(void)
   if (this_snh)
   {
     /* Additional next hop */
-    nh = cfg_allocz(sizeof(struct static_route));
+    nh = static_route_new();
     nh->net = this_srt->net;
     this_snh->mp_next = nh;
   }
 
   nh->dest = RTD_UNICAST;
-  nh->mp_head = this_srt;
+  static_hop(nh)->mp_head = this_srt;
   return nh;
 };
 
@@ -132,17 +150,17 @@ stat_nexthop:
     VIA text_or_ipa {
       this_snh = static_nexthop_new();
       if ($2.type == T_IP)
-        this_snh->via = $2.val.ip;
+        this_snh->hop->via = $2.val.ip;
       else if ($2.type == T_STRING)
-        this_snh->iface = if_get_by_name($2.val.s);
+        this_snh->hop->iface = if_get_by_name($2.val.s);
     } ipa_scope {
       if ($2.type == T_IP)
-        this_snh->iface = $4;
+        this_snh->hop->iface = $4;
       else if ($4)
         cf_error("syntax error, unexpected '%'");
     }
   | stat_nexthop DEV text {
-      this_snh->iface = if_get_by_name($3);
+      this_snh->hop->iface = if_get_by_name($3);
     }
   | stat_nexthop MPLS label_stack {
     this_snh->mls = $3;
@@ -177,7 +195,7 @@ stat_route0: ROUTE net_any {
 #ifdef CONFIG_MEMORY_OPTIMIZATIONS
      lp_save(tmp_linpool, &static_cmd_start);
 #endif
-     this_srt = cfg_allocz(sizeof(struct static_route));
+     this_srt = static_route_new();
      add_tail(&STATIC_CFG->routes, &this_srt->n);
      this_srt->net = $2;
      this_srt->mpls_label = (uint) -1;
@@ -192,11 +210,11 @@ stat_route:
    stat_route0 stat_nexthops
  | stat_route0 RECURSIVE ipa {
       this_srt->dest = RTDX_RECURSIVE;
-      this_srt->via = $3;
+      static_hop(this_srt)->via = $3;
    }
  | stat_route0 RECURSIVE ipa MPLS label_stack {
       this_srt->dest = RTDX_RECURSIVE;
-      this_srt->via = $3;
+      static_hop(this_srt)->via = $3;
       this_srt->mls = $5;
    }
  | stat_route0			{ this_srt->dest = RTD_NONE; }

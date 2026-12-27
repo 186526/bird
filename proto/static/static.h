@@ -31,14 +31,19 @@ struct static_proto {
   rtable *igp_table_ip6;		/* Table for recursive IPv6 next hop lookups */
 };
 
-struct static_route {
-  node n;
-  net_addr *net;			/* Network we route */
+struct static_nexthop {
   ip_addr via;				/* Destination router */
   struct iface *iface;			/* Destination iface, for link-local vias or device routes */
   struct neighbor *neigh;		/* Associated neighbor entry */
   struct static_route *chain;		/* Next for the same neighbor */
   struct static_route *mp_head;		/* First nexthop of this route */
+  struct bfd_request *bfd_req;
+};
+
+struct static_route {
+  node n;
+  net_addr *net;			/* Network we route */
+  struct static_nexthop *hop;
   struct static_route *mp_next;		/* Nexthops for multipath routes */
   struct f_line *cmds;			/* List of commands for setting attributes */
   uint index;				/* Distinguish different routes with same net */
@@ -49,7 +54,6 @@ struct static_route {
   byte weight;				/* Multipath next hop weight */
   byte use_bfd;				/* Configured to use BFD */
   uint mpls_label;			/* Local MPLS label, -1 if unused */
-  struct bfd_request *bfd_req;		/* BFD request, if BFD is used */
   union {
     mpls_label_stack *mls;		/* MPLS label stack; may be NULL */
     adata *aspa;			/* ASPA provider list; may be NULL */
