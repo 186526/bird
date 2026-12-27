@@ -98,6 +98,90 @@ hash_prefix6(struct hash_context *ctx, const struct f_trie_node6 *node)
   hash_word(ctx, UINT32_MAX);
 }
 
+static void
+hash_key(struct hash_context *ctx, const struct f_val *key)
+{
+  hash_word(ctx, key->type);
+  switch (key->type)
+  {
+  case T_EC:
+    hash_word(ctx, key->val.ec >> 32);
+    hash_word(ctx, key->val.ec);
+    break;
+  case T_LC:
+    hash_word(ctx, key->val.lc.asn);
+    hash_word(ctx, key->val.lc.ldp1);
+    hash_word(ctx, key->val.lc.ldp2);
+    break;
+  default:
+    hash_word(ctx, key->val.i);
+  }
+}
+
+static void
+hash_ranges(struct hash_context *ctx, const struct f_tree *tree)
+{
+  if (!tree) return;
+  hash_ranges(ctx, tree->left);
+  hash_key(ctx, &tree->from);
+  hash_key(ctx, &tree->to);
+  hash_ranges(ctx, tree->right);
+}
+
+static void
+hash_mask(struct hash_context *ctx, const struct f_path_mask *mask)
+{
+  hash_word(ctx, mask->len);
+  for (uint part = 0; part < mask->len; part++)
+  {
+    const struct f_path_mask_item *item = mask->item + part;
+    hash_word(ctx, item->kind);
+    switch (item->kind)
+    {
+    case PM_ASN:
+      hash_word(ctx, item->asn);
+      break;
+    case PM_ASN_RANGE:
+      hash_word(ctx, item->from);
+      hash_word(ctx, item->to);
+      break;
+    case PM_ASN_SET:
+      hash_ranges(ctx, item->set);
+      hash_word(ctx, UINT32_MAX);
+      break;
+    }
+  }
+}
+
+static void
+hash_match(struct hash_context *ctx, const struct f_val *constant)
+{
+  if (constant->type == T_SET)
+  {
+    hash_word(ctx, T_SET);
+    hash_ranges(ctx, constant->val.t);
+    hash_word(ctx, UINT32_MAX);
+  }
+  else if (constant->type == T_PATH_MASK)
+  {
+    hash_word(ctx, T_PATH_MASK);
+    hash_mask(ctx, constant->val.path_mask);
+  }
+  else if (constant->type == T_PREFIX_SET)
+  {
+    const struct f_trie *prefixes = constant->val.ti;
+    hash_word(ctx, T_PREFIX_SET);
+    hash_word(ctx, prefixes->ipv4);
+    hash_word(ctx, prefixes->zero);
+    if (prefixes->ipv4)
+      hash_prefix4(ctx, &prefixes->root.v4);
+    else
+      hash_prefix6(ctx, &prefixes->root.v6);
+  }
+  else
+    hash_key(ctx, constant);
+}
+
 void
 fc_digest(const struct fc_program *program, const char *version, const char *opts, char hex[65])
 {
@@ -110,17 +194,9 @@ fc_digest(const struct fc_program *program, const char *version, const char *opt
   hash_string(&ctx, version);
   hash_string(&ctx, opts);
   hash_string(&ctx, ir->name);
-  const struct f_trie *prefixes = program->prefixes;
-  hash_word(&ctx, prefixes ? 1 : 0);
-  if (prefixes)
-  {
-    hash_word(&ctx, prefixes->ipv4);
-    hash_word(&ctx, prefixes->zero);
-    if (prefixes->ipv4)
-      hash_prefix4(&ctx, &prefixes->root.v4);
-    else
-      hash_prefix6(&ctx, &prefixes->root.v6);
-  }
+  hash_word(&ctx, program->match_count);
+  for (uint pos = 0; pos < program->match_count; pos++)
+    hash_match(&ctx, program->matches[pos]);
   hash_word(&ctx, ir->count);
   for (uint pos = 0; pos < ir->count; pos++)
   {

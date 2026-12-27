@@ -189,11 +189,119 @@ def exercise(root, tmp, plugin, mode, reloads):
     print(f"{plugin} {mode} passed, {reloads} warm reloads", flush=True)
 
 
+PREDICATES = """
+router id 192.0.2.1;
+protocol device {}
+protocol static input_routes {
+  ipv4;
+  route 10.0.0.0/23 blackhole;
+  route 10.0.2.0/24 blackhole {
+    bgp_path.prepend(64512);
+    bgp_path.prepend(4200000000);
+    bgp_community.add((64512,5));
+  };
+  route 10.0.3.0/25 blackhole {
+    bgp_path.prepend(64513);
+    bgp_large_community.add((64512,1,3));
+    bgp_ext_community.add((rt,64512,4));
+  };
+  route 10.0.4.0/26 blackhole;
+}
+function early() -> bool {
+  if (64512,5) ~ bgp_community then return true;
+  if bgp_path.last ~ [64513..64519] then return false;
+  return net.len < 25;
+}
+function modify_pref() -> bool {
+  preference = 70;
+  return true;
+}
+filter nested {
+  if !((net.len = 23 || preference = 0) && net.len < 25) then reject;
+  if preference > 0 then accept;
+  reject;
+}
+filter prefixes {
+  if net ~ [10.0.2.0/24] || (net ~ [10.0.0.0/8+] && net !~ [10.0.0.0/22+]) then accept;
+  reject;
+}
+filter endpoints {
+  if bgp_path ~ [64512..64513] && bgp_path.first ~ [4200000000] then accept;
+  reject;
+}
+filter path_masks {
+  if bgp_path ~ [= * [64513..64519] =] || bgp_path ~ [= 4200000000 ? =] then accept;
+  reject;
+}
+filter guarded {
+  if early() || (net.len = 26 && !defined(bgp_community)) then accept;
+  reject;
+}
+filter lists {
+  if bgp_community ~ [(64512,1..10)] ||
+    (bgp_large_community ~ [(64512,1,*)] && bgp_ext_community ~ [(rt,64512,4)]) then accept;
+  reject;
+}
+filter members {
+  if (64512,1,3) ~ bgp_large_community && (rt,64512,4) ~ bgp_ext_community then accept;
+  reject;
+}
+filter sizes {
+  if bgp_community.len + bgp_large_community.len + bgp_ext_community.len = 2 then accept;
+  reject;
+}
+filter resumed {
+  if net.len < 24 then reject;
+  if net.len = 24 || modify_pref() then accept;
+  reject;
+}
+"""
+
+
+def predicates(root, tmp, plugin, mode):
+    config = tmp / "bird.conf"
+    settings = f'filter compiler "{plugin}"; filter compiler mode {mode};\n'
+    # Exceed the instruction budget after a legal interpreter checkpoint.
+    tests = " || ".join(f"net.len = {length}" for length in range(27))
+    limit = f"filter bounded {{ if net.len = 23 then reject; if {tests} then accept; reject; }}"
+    config.write_text(settings + PREDICATES + limit)
+    proc, command = start(root, tmp, tmp / "fc", config)
+    try:
+        wait_ready(proc, tmp / "ctl")
+        expected = {"nested": [23], "prefixes": [24, 26], "endpoints": [24],
+                    "path_masks": [24, 25], "guarded": [23, 24, 26], "lists": [24, 25],
+                    "members": [25], "sizes": [25], "resumed": [24, 25, 26],
+                    "bounded": [24, 25, 26]}
+        for name, lengths in expected.items():
+            result = command(f"show route filter {name}")
+            actual = sorted(map(int, re.findall(r"10\.0\.\d+\.0/(\d+)", result)))
+            check(actual == lengths, name + result)
+            if name == "resumed":
+                check(result.count("(70)") == 2, result)
+        memory = command("show memory")
+        compiled = len(expected) if mode != "off" else 0
+        check(f"loaded {compiled}," in memory and "interpreted 0" in memory, memory)
+        check("fallbacks 6," in memory, memory)
+        if plugin == "llvm-aot":
+            config.write_text(config.read_text().replace("[4200000000]", "[64513]"))
+            check("Reconfigured" in command("configure"), "set reload failed")
+            memory = command("show memory")
+            check(f"hits {compiled - 1}," in memory, memory)
+            result = command("show route filter endpoints")
+            check("/25" in result and "/24" not in result, result)
+    finally:
+        stop(proc)
+    print(f"{plugin} {mode} predicates passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--build", type=Path, default=Path.cwd())
     parser.add_argument("--reloads", type=int, default=100)
     args = parser.parse_args()
+    for plugin, mode in (("dummy", "off"), ("dummy", "sync"), ("llvm-aot", "sync")):
+        with tempfile.TemporaryDirectory() as tmp:
+            predicates(args.build.resolve(), Path(tmp), plugin, mode)
     with tempfile.TemporaryDirectory() as tmp:
         check_driver(args.build.resolve(), Path(tmp))
         shared_cache(args.build.resolve(), Path(tmp))

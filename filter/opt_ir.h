@@ -9,7 +9,8 @@ struct fc_program {
   struct bird_fc_compiled *compiled;
   struct fc_config *owner;
   const struct f_line *root;
-  const struct f_trie *prefixes;
+  const struct f_val **matches;
+  uint32_t match_count;
   uint32_t resume_pc;
   int pure;
 };
