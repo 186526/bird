@@ -16,6 +16,36 @@ CF_DEFINES
 static struct static_route *this_srt, *this_snh;
 static struct f_inst *this_srt_cmds, *this_srt_last_cmd;
 static uint this_srt_aspa_max;
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+static lp_state static_cmd_start;
+
+/* Only share straight-line literal updates. Calls, diagnostics and nested
+ * filter bodies retain their own source locations and configuration data. */
+static int
+static_literal_updates(const struct f_line *line)
+{
+  for (uint pos = 0; pos < line->len; pos++)
+  {
+    const struct f_line_item *item = line->items + pos;
+    switch (item->fi_code)
+    {
+    case FI_CONSTANT:
+      switch (item->i_FI_CONSTANT.val.type)
+      {
+      case T_ROUTE: case T_INT: case T_PAIR: case T_EC: case T_LC: break;
+      default: return 0;
+      }
+      break;
+    case FI_EA_GET: case FI_EA_SET:
+    case FI_PATH_PREPEND: case FI_CLIST_ADD_PAIR:
+    case FI_ECLIST_ADD_EC: case FI_LCLIST_ADD_LC:
+      break;
+    default: return 0;
+    }
+  }
+  return 1;
+}
+#endif
 
 static struct static_route *
 static_nexthop_new(void)
@@ -41,7 +71,26 @@ static_route_finish(void)
   if (net_type_match(this_srt->net, NB_DEST) == !this_srt->dest)
     cf_error("Unexpected or missing nexthop/type");
 
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  lp_state before;
+  lp_save(cfg_mem, &before);
+#endif
   this_srt->cmds = f_linearize(this_srt_cmds, 0);
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  if (static_literal_updates(this_srt->cmds))
+  {
+    if (this_srt != HEAD(STATIC_CFG->routes))
+    {
+      const struct static_route *previous = (const void *) this_srt->n.prev;
+      if (f_same(this_srt->cmds, previous->cmds))
+      {
+	this_srt->cmds = previous->cmds;
+	lp_restore(cfg_mem, &before);
+      }
+    }
+    lp_restore(tmp_linpool, &static_cmd_start);
+  }
+#endif
 }
 
 CF_DECLS
@@ -125,6 +174,9 @@ stat_mpls:
  ;
 
 stat_route0: ROUTE net_any {
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+     lp_save(tmp_linpool, &static_cmd_start);
+#endif
      this_srt = cfg_allocz(sizeof(struct static_route));
      add_tail(&STATIC_CFG->routes, &this_srt->n);
      this_srt->net = $2;
