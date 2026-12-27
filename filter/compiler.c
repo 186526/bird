@@ -85,7 +85,9 @@ account_native(struct f_eval_ctx *ctx UNUSED, uint32_t instructions)
     state->native += instructions;
 }
 
-static const struct bird_fc_helpers helpers = { sizeof(helpers), fc_read, fc_prefetch, account_native };
+static const struct bird_fc_helpers helpers = {
+  sizeof(helpers), fc_read, fc_prefetch, account_native, fc_probe
+};
 static const struct bird_fc_host_api host = {
   BIRD_FC_ABI_VERSION, sizeof(host), &helpers, fc_fallback, malloc, free, fc_log
 };

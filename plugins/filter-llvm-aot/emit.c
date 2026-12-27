@@ -10,7 +10,7 @@ struct emitter {
   LLVMContextRef context;
   LLVMModuleRef module;
   LLVMBuilderRef builder;
-  LLVMTypeRef word, ptr, read_type, eval_type;
+  LLVMTypeRef word, wide, ptr, read_type, probe_type, eval_type;
   LLVMValueRef eval;
   LLVMValueRef steps;
   const struct f_opt_ir *ir;
@@ -62,6 +62,53 @@ emit_result(struct emitter *gen, LLVMValueRef result)
   LLVMBuildRet(gen->builder, result);
 }
 
+static LLVMValueRef
+emit_first_asn(struct emitter *gen, LLVMValueRef raw)
+{
+  /* Only a nonempty AS_SEQUENCE exposes a first ASN. The host supplies
+   * a zero header for an absent attribute or a truncated segment. */
+  LLVMBuilderRef builder = gen->builder;
+  LLVMValueRef header = LLVMBuildLShr(builder, raw, LLVMConstInt(gen->wide, 32, 0), "header");
+  LLVMValueRef type = LLVMBuildLShr(builder, header, LLVMConstInt(gen->wide, 8, 0), "type");
+  LLVMValueRef size = LLVMBuildAnd(builder, header, LLVMConstInt(gen->wide, 255, 0), "size");
+  LLVMValueRef sequence = LLVMBuildICmp(builder, LLVMIntEQ, type, LLVMConstInt(gen->wide, 2, 0), "seq");
+  LLVMValueRef nonempty = LLVMBuildICmp(builder, LLVMIntNE, size, LLVMConstNull(gen->wide), "nonempty");
+  LLVMValueRef valid = LLVMBuildAnd(builder, sequence, nonempty, "valid");
+  LLVMValueRef asn = LLVMBuildTrunc(builder, raw, gen->word, "asn");
+  return LLVMBuildSelect(builder, valid, asn, word(gen, 0), "first");
+}
+
+static LLVMValueRef
+emit_read(struct emitter *gen, struct bird_fc_insn op, LLVMValueRef *args)
+{
+  LLVMBuilderRef builder = gen->builder;
+  LLVMValueRef read = LLVMGetParam(gen->eval, 1);
+  if (op.left == FC_PROBE_NONE)
+    return LLVMBuildCall2(builder, gen->read_type, read, args, 2, "read");
+
+  LLVMValueRef probe = LLVMGetParam(gen->eval, 3);
+  LLVMValueRef raw = LLVMBuildCall2(builder, gen->probe_type, probe, args, 2, "probe");
+  if (op.left == FC_PROBE_FIRST)
+    return emit_first_asn(gen, raw);
+
+  LLVMBasicBlockRef origin = LLVMGetInsertBlock(builder);
+  LLVMBasicBlockRef lookup = block(gen, gen->eval, "lookup");
+  LLVMBasicBlockRef merge = block(gen, gen->eval, "merge");
+  LLVMValueRef mask = LLVMConstInt(gen->wide, UINT64_C(1) << op.right, 0);
+  LLVMValueRef bit = LLVMBuildAnd(builder, raw, mask, "bit");
+  LLVMValueRef possible = LLVMBuildICmp(builder, LLVMIntNE, bit, LLVMConstNull(gen->wide), "possible");
+  LLVMBuildCondBr(builder, possible, lookup, merge);
+  LLVMPositionBuilderAtEnd(builder, lookup);
+  LLVMValueRef value = LLVMBuildCall2(builder, gen->read_type, read, args, 2, "read");
+  LLVMBuildBr(builder, merge);
+  LLVMPositionBuilderAtEnd(builder, merge);
+  LLVMValueRef result = LLVMBuildPhi(builder, gen->word, "value");
+  LLVMValueRef absent = word(gen, 0);
+  LLVMAddIncoming(result, &absent, &origin, 1);
+  LLVMAddIncoming(result, &value, &lookup, 1);
+  return result;
+}
+
 static void
 emit_scalar(struct emitter *gen)
 {
@@ -95,7 +142,7 @@ emit_scalar(struct emitter *gen)
       LLVMBuildStore(builder, LLVMBuildAdd(builder, count, word(gen, 1), "inc"), gen->steps);
     }
     LLVMValueRef args[] = { LLVMGetParam(eval, 0), word(gen, op.imm) };
-    LLVMValueRef left = values[op.left];
+    LLVMValueRef left = op.op == FC_READ ? NULL : values[op.left];
     switch (op.op)
     {
     case FC_IMM: values[pc] = args[1]; break;
@@ -107,9 +154,7 @@ emit_scalar(struct emitter *gen)
       LLVMBuildBr(builder, labels[op.imm]);
       continue;
     case FC_COPY: values[pc] = left; break;
-    case FC_READ:
-      values[pc] = LLVMBuildCall2(builder, gen->read_type, LLVMGetParam(eval, 1), args, 2, "read");
-      break;
+    case FC_READ: values[pc] = emit_read(gen, op, args); break;
     case FC_STEP:
       emit_result(gen, LLVMBuildCall2(builder, gen->read_type, LLVMGetParam(eval, 2), args, 2, "resume"));
       continue;
@@ -152,8 +197,8 @@ static void
 emit_batch(struct emitter *gen)
 {
   LLVMBuilderRef builder = gen->builder;
-  LLVMTypeRef args[] = { gen->ptr, gen->word, gen->ptr, gen->ptr, gen->ptr, gen->ptr };
-  LLVMTypeRef type = LLVMFunctionType(LLVMVoidTypeInContext(gen->context), args, 6, 0);
+  LLVMTypeRef args[] = { gen->ptr, gen->word, gen->ptr, gen->ptr, gen->ptr, gen->ptr, gen->ptr };
+  LLVMTypeRef type = LLVMFunctionType(LLVMVoidTypeInContext(gen->context), args, 7, 0);
   LLVMValueRef fn = LLVMAddFunction(gen->module, "bird_batch_v1", type);
   LLVMBasicBlockRef entry = block(gen, fn, "entry"), loop = block(gen, fn, "schedule");
   LLVMBasicBlockRef prefetch = block(gen, fn, "prefetch"), run = block(gen, fn, "resume");
@@ -175,8 +220,8 @@ emit_batch(struct emitter *gen)
   emit_prefetch(gen, fn, ctx);
   LLVMBuildBr(builder, next);
   LLVMPositionBuilderAtEnd(builder, run);
-  LLVMValueRef input[] = { ctx, LLVMGetParam(fn, 3), LLVMGetParam(fn, 4) };
-  LLVMValueRef result = LLVMBuildCall2(builder, gen->eval_type, gen->eval, input, 3, "result");
+  LLVMValueRef input[] = { ctx, LLVMGetParam(fn, 3), LLVMGetParam(fn, 4), LLVMGetParam(fn, 6) };
+  LLVMValueRef result = LLVMBuildCall2(builder, gen->eval_type, gen->eval, input, 4, "result");
   LLVMValueRef slot = LLVMBuildGEP2(builder, gen->word, LLVMGetParam(fn, 2), &index, 1, "out");
   LLVMBuildStore(builder, result, slot);
   LLVMBuildBr(builder, next);
@@ -197,11 +242,13 @@ static void
 generate(struct emitter *gen)
 {
   gen->word = LLVMInt32TypeInContext(gen->context);
+  gen->wide = LLVMInt64TypeInContext(gen->context);
   gen->ptr = LLVMPointerTypeInContext(gen->context, 0);
   LLVMTypeRef read_args[] = { gen->ptr, gen->word };
   gen->read_type = LLVMFunctionType(gen->word, read_args, 2, 0);
-  LLVMTypeRef params[] = { gen->ptr, gen->ptr, gen->ptr };
-  gen->eval_type = LLVMFunctionType(gen->word, params, 3, 0);
+  gen->probe_type = LLVMFunctionType(gen->wide, read_args, 2, 0);
+  LLVMTypeRef params[] = { gen->ptr, gen->ptr, gen->ptr, gen->ptr };
+  gen->eval_type = LLVMFunctionType(gen->word, params, 4, 0);
   gen->eval = LLVMAddFunction(gen->module, "bird_eval_v1", gen->eval_type);
   char symbol[300];
   snprintf(symbol, sizeof(symbol), "bird_filter_%s", gen->ir->name);

@@ -455,7 +455,15 @@ ea_slot(uint id)
 static inline u64
 ea_presence(uint id)
 {
-  return 1ULL << ((id + EA_PROTO(id) * 13) & 63);
+  return 1ULL << ea_presence_bit(id);
+}
+
+u64
+ea_presence_mask(const ea_list *list)
+{
+  if (!list) return 0;
+  if (!(list->flags & EALF_INDEXED)) return UINT64_MAX;
+  return ((const struct ea_index *) list - 1)->present;
 }
 
 static void

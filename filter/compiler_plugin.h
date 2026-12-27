@@ -29,6 +29,15 @@ enum bird_fc_opcode {
 #define BIRD_FC_LOCALS 16u
 #define BIRD_FC_CAP_LOOPS 8u
 
+/* Optional FC_READ acceleration. Backends may always call read(ctx, imm).
+ * left selects a probe, right is the bit number for mask probes.
+ * A zero bit proves absence. A set bit requires the normal read.
+ * The path probe packs segment type, count, first ASN into bits 47..0
+ * in that order, or returns zero when fewer than six bytes are present. */
+enum bird_fc_probe {
+  FC_PROBE_NONE, FC_PROBE_PRESENCE, FC_PROBE_BLOOM, FC_PROBE_FIRST
+};
+
 struct bird_fc_insn {
   uint32_t op, left, right, imm;
 };
@@ -45,6 +54,7 @@ struct bird_fc_helpers {
   uint32_t (*read)(struct f_eval_ctx *, uint32_t id);
   const void *(*prefetch)(struct f_eval_ctx *, uint32_t id);
   void (*account_native)(struct f_eval_ctx *, uint32_t instructions);
+  uint64_t (*probe)(struct f_eval_ctx *, uint32_t id);
 };
 
 struct bird_fc_host_api {

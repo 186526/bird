@@ -47,6 +47,7 @@ struct fc_program *fc_lower(struct config *, struct filter *, struct fc_metadata
 void fc_digest(const struct fc_program *, const char *version, const char *opts, char hex[65]);
 uint32_t fc_interpret(struct f_eval_ctx *);
 uint32_t fc_read(struct f_eval_ctx *, uint32_t);
+uint64_t fc_probe(struct f_eval_ctx *, uint32_t);
 const void *fc_prefetch(struct f_eval_ctx *, uint32_t);
 uint32_t fc_fallback(struct f_eval_ctx *, uint32_t);
 #endif

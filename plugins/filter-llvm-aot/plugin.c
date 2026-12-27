@@ -48,19 +48,21 @@ account(struct llvm_instance *compiler, const struct rusage *usage)
 
 typedef uint32_t (*read_fn)(struct f_eval_ctx *, uint32_t);
 typedef const void *(*prefetch_fn)(struct f_eval_ctx *, uint32_t);
+typedef uint64_t (*probe_fn)(struct f_eval_ctx *, uint32_t);
 struct artifact {
   struct bird_fc_compiled api;
   const struct bird_fc_host_api *host;
   void *handle;
-  uint32_t (*eval)(struct f_eval_ctx *, read_fn, read_fn);
-  void (*batch)(struct f_eval_ctx *const *, uint32_t, uint32_t *, read_fn, read_fn, prefetch_fn);
+  uint32_t (*eval)(struct f_eval_ctx *, read_fn, read_fn, probe_fn);
+  void (*batch)(struct f_eval_ctx *const *, uint32_t, uint32_t *, read_fn, read_fn, prefetch_fn, probe_fn);
 };
 
 static uint32_t
 eval(struct bird_fc_compiled *self, struct f_eval_ctx *ctx)
 {
   struct artifact *obj = self->priv;
-  uint32_t result = obj->eval(ctx, obj->host->helpers->read, obj->host->fallback_step);
+  const struct bird_fc_helpers *helpers = obj->host->helpers;
+  uint32_t result = obj->eval(ctx, helpers->read, obj->host->fallback_step, helpers->probe);
   if (result >> 8)
     obj->host->helpers->account_native(ctx, result >> 8);
   return result & 0xff;
@@ -71,8 +73,9 @@ batch(struct bird_fc_compiled *self, struct f_eval_ctx *const *contexts, size_t 
 {
   struct artifact *obj = self->priv;
   if (!count || count > BIRD_FC_WIDTH) return 0;
-  obj->batch(contexts, count, out, obj->host->helpers->read,
-             obj->host->fallback_step, obj->host->helpers->prefetch);
+  const struct bird_fc_helpers *helpers = obj->host->helpers;
+  obj->batch(contexts, count, out, helpers->read, obj->host->fallback_step,
+             helpers->prefetch, helpers->probe);
   if (out[0] >> 8)
   {
     uint32_t total = 0;
@@ -202,7 +205,8 @@ static void *
 init(const struct bird_fc_host_api *host, const char *options)
 {
   if (host->abi_version != BIRD_FC_ABI_VERSION || host->size < sizeof(*host)) return NULL;
-  if (host->helpers->size < sizeof(*host->helpers) || !host->helpers->account_native) return NULL;
+  if (host->helpers->size < sizeof(*host->helpers) || !host->helpers->account_native ||
+      !host->helpers->probe) return NULL;
   if (*options && strcmp(options, "opt-level=2") && strcmp(options, "opt-level=3")) return NULL;
   struct llvm_instance *compiler = calloc(1, sizeof(*compiler));
   if (!compiler) return NULL;
@@ -217,6 +221,6 @@ init(const struct bird_fc_host_api *host, const char *options)
 const struct bird_fc_plugin bird_fc_plugin_v1 = {
   BIRD_FC_ABI_VERSION, sizeof(struct bird_fc_plugin),
   BIRD_FC_CAP_AOT | BIRD_FC_CAP_BATCH_CORO | BIRD_FC_CAP_LOOPS,
-  "llvm-aot", "1.2-" LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
+  "llvm-aot", "1.3-" LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
   init, compile, load, free
 };

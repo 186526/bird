@@ -4,6 +4,7 @@
 #include "nest/route.h"
 #include "nest/attrs.h"
 #include "lib/poptrie.h"
+#include "lib/unaligned.h"
 #include "filter/f-inst.h"
 #include "filter/eval_ctx.h"
 #include "filter/opt_ir.h"
@@ -501,6 +502,36 @@ lower(struct builder *builder, struct fc_program *program)
   return 1;
 }
 
+#ifdef CONFIG_FAST_HELPERS
+static void
+select_probes(struct builder *builder)
+{
+  for (uint pos = 0; pos < builder->count; pos++)
+  {
+    struct bird_fc_insn *op = builder->code + pos;
+    if (op->op != FC_READ) continue;
+    uint kind = op->imm & 255;
+    if (kind == READ_FIRST)
+      op->left = FC_PROBE_FIRST;
+    if (kind == READ_DEFINED)
+    {
+      op->left = FC_PROBE_PRESENCE;
+      op->right = ea_presence_bit((op->imm >> 8) & EA_CODE_MASK);
+    }
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+    if (kind == READ_MATCH + T_CLIST || kind == READ_MATCH + T_LCLIST)
+    {
+      const struct f_val *value = builder->matches[op->imm >> 24];
+      if (value->type == T_SET) continue;
+      uint key = value->type == T_LC ? value->val.lc.asn : value->val.i;
+      op->left = FC_PROBE_BLOOM;
+      op->right = u32_hash(key) >> 26;
+    }
+#endif
+  }
+}
+#endif
+
 struct fc_program *
 fc_lower(struct config *cfg, struct filter *filter, struct fc_metadata *metadata)
 {
@@ -533,6 +564,9 @@ fc_lower(struct config *cfg, struct filter *filter, struct fc_metadata *metadata
   }
   metadata->bytes += bytes;
   metadata->peak = metadata->bytes;
+#ifdef CONFIG_FAST_HELPERS
+  select_probes(&b);
+#endif
   struct fc_program *program = lp_alloc(cfg->mem, sizeof(*program));
   struct bird_fc_insn *code = lp_alloc(cfg->mem, b.count * sizeof(*code));
   memcpy(code, b.code, b.count * sizeof(*code));
@@ -621,6 +655,26 @@ case_value(struct f_eval_ctx *ctx, uint id)
     }
   }
   bug("Incomplete integer case");
+}
+
+uint64_t
+fc_probe(struct f_eval_ctx *ctx, uint32_t id)
+{
+  ea_list *list = ctx->edited ?: ctx->route->attrs->eattrs;
+#ifdef CONFIG_FAST_HELPERS
+  if ((id & 255) == READ_DEFINED)
+    return ea_presence_mask(list);
+#endif
+  const eattr *attr = ea_find(list, (id >> 8) & EA_CODE_MASK);
+  if (!attr) return 0;
+  if ((id & 255) == READ_FIRST)
+  {
+    const adata *path = attr->u.ptr;
+    if (path->length < 6) return 0;
+    return ((u64) get_u16(path->data) << 32) | get_u32(path->data + 2);
+  }
+  /* Zero means that no index was built. Every key remains possible. */
+  return ea_bloom(list, attr) ?: UINT64_MAX;
 }
 
 uint32_t

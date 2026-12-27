@@ -749,6 +749,10 @@ int nexthop_is_sorted(struct nexthop *x);
 void rta_init(void);
 void rta_show_sharing(struct cli *);
 u64 ea_bloom(const ea_list *, const eattr *);
+#ifdef CONFIG_FAST_HELPERS
+static inline uint ea_presence_bit(uint id) { return (id + EA_PROTO(id) * 13) & 63; }
+u64 ea_presence_mask(const ea_list *);
+#endif
 static inline size_t rta_size(const rta *a) { return sizeof(rta) + sizeof(u32)*a->nh.labels; }
 #define RTA_MAX_SIZE (sizeof(rta) + sizeof(u32)*MPLS_MAX_LABEL_STACK)
 rta *rta_lookup(rta *);			/* Get rta equivalent to this one, uc++ */

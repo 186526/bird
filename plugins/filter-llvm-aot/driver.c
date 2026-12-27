@@ -13,7 +13,13 @@ valid_program(const struct f_opt_ir *ir)
   for (uint32_t pos = 0; pos < ir->count; pos++)
   {
     struct bird_fc_insn op = ir->code[pos];
-    if (op.left >= ir->count || op.right >= ir->count) return 0;
+    if (op.op == FC_READ)
+    {
+      /* Probe selectors and bitmap offsets do not refer to result slots. */
+      if (op.left > FC_PROBE_FIRST || op.right >= 64) return 0;
+    }
+    else if (op.left >= ir->count || op.right >= ir->count)
+      return 0;
     switch (op.op)
     {
     case FC_STORE:
