@@ -18,6 +18,7 @@
 #include "rpki.h"
 #include "transport.h"
 #include "packets.h"
+#include "lib/aux_worker.h"
 
 #define RPKI_ADD_FLAG 		0b00000001
 
@@ -831,42 +832,32 @@ rpki_prefix_pdu_2_net_addr(const struct pdu_header *pdu, net_addr_union *n)
 }
 
 static int
-rpki_handle_prefix_pdu(struct rpki_cache *cache, const struct pdu_header *pdu)
+rpki_prefix_valid(const struct pdu_header *pdu)
+{
+  /* Flags, prefix_len and max_prefix_len share their offsets in both PDUs. */
+  const struct pdu_ipv4 *prefix = (const void *) pdu;
+  uint limit = pdu->type == IPV4_PREFIX ? IP4_MAX_PREFIX_LENGTH : IP6_MAX_PREFIX_LENGTH;
+  return prefix->prefix_len <= prefix->max_prefix_len && prefix->max_prefix_len <= limit;
+}
+
+static int
+rpki_handle_prefix_pdu(struct rpki_cache *cache, const struct pdu_header *pdu, int valid)
 {
   const struct rpki_config *cf = (void *) cache->p->p.cf;
-
   const enum pdu_type type = pdu->type;
-  ASSERT(type == IPV4_PREFIX || type == IPV6_PREFIX);
+
+  if (!valid)
+  {
+    RPKI_WARN(cache->p, "Received corrupt packet from RPKI cache server: invalid pxlen or max_pxlen");
+    byte tmp[pdu->len];
+    const struct pdu_header *original = rpki_pdu_back_to_network_byte_order((void *) tmp, pdu);
+    rpki_send_error_pdu(cache, CORRUPT_DATA, pdu->len, original, "Corrupted PDU: invalid pxlen or max_pxlen");
+    rpki_cache_change_state(cache, RPKI_CS_ERROR_FATAL);
+    return RPKI_ERROR;
+  }
 
   net_addr_union addr = {};
   rpki_prefix_pdu_2_net_addr(pdu, &addr);
-
-  if (type == IPV4_PREFIX)
-  {
-    if ((addr.roa4.pxlen > addr.roa4.max_pxlen) ||
-	(addr.roa4.max_pxlen > IP4_MAX_PREFIX_LENGTH))
-    {
-      RPKI_WARN(cache->p, "Received corrupt packet from RPKI cache server: invalid pxlen or max_pxlen");
-      byte tmp[pdu->len];
-      const struct pdu_header *hton_pdu = rpki_pdu_back_to_network_byte_order((void *) tmp, (const void *) pdu);
-      rpki_send_error_pdu(cache, CORRUPT_DATA, pdu->len, hton_pdu, "Corrupted PDU: invalid pxlen or max_pxlen");
-      rpki_cache_change_state(cache, RPKI_CS_ERROR_FATAL);
-      return RPKI_ERROR;
-    }
-  }
-  else
-  {
-    if ((addr.roa6.pxlen > addr.roa6.max_pxlen) ||
-	(addr.roa6.max_pxlen > IP6_MAX_PREFIX_LENGTH))
-    {
-      RPKI_WARN(cache->p, "Received corrupt packet from RPKI cache server: invalid pxlen or max_pxlen");
-      byte tmp[pdu->len];
-      const struct pdu_header *hton_pdu = rpki_pdu_back_to_network_byte_order((void *) tmp, (const void *) pdu);
-      rpki_send_error_pdu(cache, CORRUPT_DATA, pdu->len, hton_pdu, "Corrupted PDU: invalid pxlen or max_pxlen");
-      rpki_cache_change_state(cache, RPKI_CS_ERROR_FATAL);
-      return RPKI_ERROR;
-    }
-  }
 
   if (cf->ignore_max_length)
   {
@@ -1022,7 +1013,7 @@ rpki_rx_packet(struct rpki_cache *cache, struct pdu_header *pdu)
 
   case IPV4_PREFIX:
   case IPV6_PREFIX:
-    rpki_handle_prefix_pdu(cache, pdu);
+    rpki_handle_prefix_pdu(cache, pdu, rpki_prefix_valid(pdu));
     break;
 
   case END_OF_DATA:
@@ -1051,6 +1042,115 @@ rpki_rx_packet(struct rpki_cache *cache, struct pdu_header *pdu)
   };
 }
 
+#ifdef CONFIG_AUX_WORKERS
+#define RPKI_MIN_BATCH 64
+
+struct rpki_validation {
+  struct aux_job job;
+  struct rpki_cache *cache;	/* Main loop only, cleared when the session ends */
+  uint length;
+  uint valid_bytes;
+  bool ready;
+  _Alignas(u32) byte packets[];
+};
+
+void
+rpki_cancel_validation(struct rpki_cache *cache)
+{
+  if (cache->validation)
+  {
+    cache->validation->cache = NULL;
+    cache->validation = NULL;
+  }
+}
+
+static void
+rpki_validate_prefixes(struct aux_job *job)
+{
+  struct rpki_validation *batch = (void *) job;
+  while (batch->valid_bytes < batch->length)
+  {
+    struct pdu_header *pdu = (void *) (batch->packets + batch->valid_bytes);
+    rpki_pdu_to_host_byte_order(pdu);
+    if (!rpki_prefix_valid(pdu))
+      break;
+    batch->valid_bytes += pdu->len;
+  }
+  batch->ready = true;
+}
+
+static void
+rpki_finish_validation(struct aux_job *job)
+{
+  struct rpki_validation *batch = (void *) job;
+  struct rpki_cache *cache = batch->cache;
+
+  /* Shutdown also drains unstarted jobs. A closed transport cannot resume. */
+  if (cache && !batch->ready)
+    rpki_cancel_validation(cache);
+
+  for (uint offset = 0; batch->cache && offset < batch->length; )
+  {
+    const struct pdu_header *pdu = (void *) (batch->packets + offset);
+    bool valid = offset < batch->valid_bytes;
+    rpki_log_packet(cache, pdu, RPKI_RECV);
+    rpki_handle_prefix_pdu(cache, pdu, valid);
+    if (!valid)
+      break;
+    offset += pdu->len;
+  }
+
+  if (batch->cache)
+  {
+    sock *sk = cache->tr_sock->sk;
+    cache->validation = NULL;
+    sk->rx_hook = rpki_rx_hook;
+    if (sk->rpos != sk->rbuf && rpki_rx_hook(sk, sk->rpos - sk->rbuf))
+      sk->rpos = sk->rbuf;
+  }
+  free(batch);
+}
+
+static uint
+rpki_queue_prefixes(struct rpki_cache *cache, const byte *start, uint available)
+{
+  uint length = 0, count = 0;
+  while (available - length >= RPKI_PDU_HEADER_LEN)
+  {
+    const struct pdu_header *pdu = (const void *) (start + length);
+    if ((pdu->type != IPV4_PREFIX && pdu->type != IPV6_PREFIX) || pdu->ver != cache->version)
+      break;
+    uint size = ntohl(pdu->len);
+    if (size != min_pdu_size[pdu->type] || size > available - length)
+      break;
+    length += size;
+    count++;
+  }
+
+  if (count < RPKI_MIN_BATCH)
+    return 0;
+
+  size_t bytes = sizeof(struct rpki_validation) + length;
+  struct rpki_validation *batch = xmalloc(bytes);
+  *batch = (struct rpki_validation) {
+    .job = { .work = rpki_validate_prefixes, .finish = rpki_finish_validation, .bytes = bytes },
+    .cache = cache, .length = length,
+  };
+  memcpy(batch->packets, start, length);
+  if (!aux_submit(&batch->job))
+  {
+    free(batch);
+    return 0;
+  }
+
+  /* Pause only this connection. End of Data must follow all preceding ROAs. */
+  cache->validation = batch;
+  cache->tr_sock->sk->rx_hook = NULL;
+  CACHE_TRACE(D_EVENTS, cache, "Queued %u prefixes for validation", count);
+  return length;
+}
+#endif
+
 int
 rpki_rx_hook(struct birdsock *sk, uint size)
 {
@@ -1059,13 +1159,16 @@ rpki_rx_hook(struct birdsock *sk, uint size)
 
   byte *pkt_start = sk->rbuf;
   byte *end = pkt_start + size;
+#ifdef CONFIG_AUX_WORKERS
+  bool try_batch = true;
+#endif
 
   DBG("rx hook got %u bytes \n", size);
 
   /* Detect socket close during packet processing */
   cache->tr_sock->sk_closed = false;
 
-  while (end >= pkt_start + RPKI_PDU_HEADER_LEN)
+  while (end - pkt_start >= RPKI_PDU_HEADER_LEN)
   {
     struct pdu_header *pdu = (void *) pkt_start;
     u32 pdu_size = ntohl(pdu->len);
@@ -1076,9 +1179,24 @@ rpki_rx_hook(struct birdsock *sk, uint size)
       return 1; /* Purge recv buffer */
     }
 
-    if (end < pkt_start + pdu_size)
+    if (end - pkt_start < pdu_size)
       break;
 
+#ifdef CONFIG_AUX_WORKERS
+    if (try_batch && cache->state == RPKI_CS_SYNC_RUNNING &&
+	(pdu->type == IPV4_PREFIX || pdu->type == IPV6_PREFIX) &&
+	(size_t) (end - pkt_start) >= RPKI_MIN_BATCH * sizeof(struct pdu_ipv4))
+    {
+      uint queued = rpki_queue_prefixes(cache, pkt_start, end - pkt_start);
+      if (queued)
+      {
+	pkt_start += queued;
+	break;
+      }
+      /* Avoid rescanning the buffer for every PDU when the queue is full. */
+      try_batch = false;
+    }
+#endif
     rpki_rx_packet(cache, pdu);
 
     /* It is possible that bird socket was freed/closed */

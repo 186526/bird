@@ -52,6 +52,9 @@ enum rpki_cache_state {
 };
 
 struct rpki_cache {
+#ifdef CONFIG_AUX_WORKERS
+  struct rpki_validation *validation;
+#endif
   pool *pool;				/* Pool containing cache objects */
   struct rpki_proto *p;
 
@@ -94,6 +97,9 @@ void rpki_table_remove_aspa(struct rpki_cache *cache, struct channel *channel, u
  */
 
 void rpki_cache_change_state(struct rpki_cache *cache, const enum rpki_cache_state new_state);
+#ifdef CONFIG_AUX_WORKERS
+void rpki_cancel_validation(struct rpki_cache *cache);
+#endif
 
 
 /*

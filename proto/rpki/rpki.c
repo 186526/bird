@@ -228,6 +228,9 @@ rpki_force_restart_proto(struct rpki_proto *p)
   if (p->cache)
   {
     CACHE_DBG(p->cache, "Connection object destroying");
+#ifdef CONFIG_AUX_WORKERS
+    rpki_cancel_validation(p->cache);
+#endif
   }
 
   /* Sign as freed */
@@ -399,6 +402,10 @@ rpki_stop_expire_timer_event(struct rpki_cache *cache)
 static int
 rpki_sync_is_stuck(struct rpki_cache *cache)
 {
+#ifdef CONFIG_AUX_WORKERS
+  if (cache->validation)
+    return 0;
+#endif
   return !sk_rx_ready(cache->tr_sock->sk) && (
       !cache->last_rx_prefix || (current_time() - cache->last_rx_prefix > 10 S)
       );
@@ -655,6 +662,9 @@ static void
 rpki_close_connection(struct rpki_cache *cache)
 {
   CACHE_TRACE(D_EVENTS, cache, "Closing a connection");
+#ifdef CONFIG_AUX_WORKERS
+  rpki_cancel_validation(cache);
+#endif
   rpki_tr_close(cache->tr_sock);
   proto_notify_state(&cache->p->p, PS_START);
 }
