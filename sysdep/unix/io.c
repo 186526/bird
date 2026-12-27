@@ -938,6 +938,13 @@ static struct birdsock *current_sock;
 static struct birdsock *stored_sock;
 
 static inline sock *
+sk_first(void)
+{
+  node *head = HEAD(sock_list);
+  return NODE_VALID(head) ? SKIP_BACK(sock, n, head) : NULL;
+}
+
+static inline sock *
 sk_next(sock *s)
 {
   if (!s->n.next->next)
@@ -2592,8 +2599,7 @@ io_loop(void)
 	{
 	  times_update(&main_timeloop);
 
-	  /* guaranteed to be non-empty */
-	  current_sock = SKIP_BACK(sock, n, HEAD(sock_list));
+	  current_sock = sk_first();
 
 	  while (current_sock)
 	    {
@@ -2641,9 +2647,8 @@ io_loop(void)
 	  short_loops = 0;
 
 	  int count = 0;
-	  current_sock = stored_sock;
-	  if (current_sock == NULL)
-	    current_sock = SKIP_BACK(sock, n, HEAD(sock_list));
+	  /* Fast callbacks may have closed the last socket. */
+	  current_sock = stored_sock ?: sk_first();
 
 	  while (current_sock && count < MAX_RX_STEPS)
 	    {
