@@ -14,6 +14,27 @@
 #include "nest/attrs.h"
 #include "lib/resource.h"
 #include "lib/string.h"
+#if defined(CONFIG_FAST_HELPERS) && defined(__SSE2__)
+#include <immintrin.h>
+
+__attribute__((target("avx2")))
+static int
+contains_avx2(const u32 *data, uint count, u32 value)
+{
+  __m256i needle = _mm256_set1_epi32(value);
+  while (count >= 8)
+  {
+    __m256i block = _mm256_loadu_si256((const __m256i *) data);
+    if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(block, needle))) return 1;
+    data += 8;
+    count -= 8;
+  }
+  while (count--) if (*data++ == value) return 1;
+  return 0;
+}
+#elif defined(CONFIG_FAST_HELPERS) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 /**
  * int_set_format - format an &set for printing
@@ -196,6 +217,26 @@ int_set_contains(const struct adata *list, u32 val)
   int len = int_set_get_size(list);
   int i;
 
+#if defined(CONFIG_FAST_HELPERS) && defined(__SSE2__)
+  if (len >= 8 && __builtin_cpu_supports("avx2"))
+    return contains_avx2(l, len, val);
+  while (len >= 4)
+  {
+    __m128i block = _mm_loadu_si128((const __m128i *) l);
+    if (_mm_movemask_epi8(_mm_cmpeq_epi32(block, _mm_set1_epi32(val)))) return 1;
+    l += 4;
+    len -= 4;
+  }
+#elif defined(CONFIG_FAST_HELPERS) && defined(__ARM_NEON)
+  while (len >= 4)
+  {
+    uint32x4_t match = vceqq_u32(vld1q_u32(l), vdupq_n_u32(val));
+    uint32x2_t pair = vorr_u32(vget_low_u32(match), vget_high_u32(match));
+    if (vget_lane_u32(pair, 0) | vget_lane_u32(pair, 1)) return 1;
+    l += 4;
+    len -= 4;
+  }
+#endif
   for (i = 0; i < len; i++)
     if (*l++ == val)
       return 1;

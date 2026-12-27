@@ -13,6 +13,7 @@ CF_HDR
 #include "filter/f-inst.h"
 #include "filter/data.h"
 
+#include "lib/poptrie.h"
 CF_DEFINES
 
 static inline u32 pair(u32 a, u32 b) { return (a << 16) | b; }
@@ -829,7 +830,11 @@ constant:
      $$ = f_new_inst(FI_CONSTANT, (struct f_val) { .type = T_SET, .val.t = build_tree($2, true), });
      DBG( "ook\n" );
  }
- | '[' fprefix_set ']' { $$ = f_new_inst(FI_CONSTANT, (struct f_val) { .type = T_PREFIX_SET, .val.ti = $2, }); }
+ | '[' fprefix_set ']' {
+     trie_index_build_limit($2, POPTRIE_MAX_BYTES - new_config->prefix_index_bytes);
+     new_config->prefix_index_bytes += trie_index_size($2);
+     $$ = f_new_inst(FI_CONSTANT, (struct f_val) { .type = T_PREFIX_SET, .val.ti = $2, });
+ }
  | ENUM_TOKEN { $$ = f_new_inst(FI_CONSTANT, (struct f_val) { .type = $1 >> 16, .val.i = $1 & 0xffff, }); }
  ;
 

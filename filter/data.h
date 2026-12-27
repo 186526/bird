@@ -162,6 +162,7 @@ struct f_prefix {
 };
 
 struct f_tree {
+  struct f_tree_index *index;
   struct f_tree *left, *right;
   struct f_val from, to;
   void *data;
@@ -203,6 +204,8 @@ struct f_trie_node
 
 struct f_trie
 {
+  struct prefix_index *index;
+  u32 entry_count;
   linpool *lp;
   u8 zero;
   s8 ipv4;				/* -1 for undefined / empty */
@@ -232,6 +235,8 @@ void tree_walk(const struct f_tree *t, void (*hook)(const struct f_tree *, void 
 
 struct f_trie *f_new_trie(linpool *lp, uint data_size);
 void *trie_add_prefix(struct f_trie *t, const net_addr *n, uint l, uint h);
+void trie_index_build(struct f_trie *t);
+size_t trie_index_size(const struct f_trie *t);
 int trie_match_net(const struct f_trie *t, const net_addr *n);
 int trie_match_longest_ip4(const struct f_trie *t, const net_addr_ip4 *net, net_addr_ip4 *dst, ip4_addr *found0);
 int trie_match_longest_ip6(const struct f_trie *t, const net_addr_ip6 *net, net_addr_ip6 *dst, ip6_addr *found0);

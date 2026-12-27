@@ -12,6 +12,7 @@
 #include "filter/filter.h"
 #include "filter/data.h"
 #include "conf/conf.h"
+#include "lib/poptrie.h"
 
 #define TESTS_NUM		10
 #define PREFIXES_NUM 		32
@@ -857,6 +858,116 @@ t_trie_walk_to_root(void)
   return 1;
 }
 
+/* Test every length on paths crossing both trie steps and word boundaries. */
+static void
+index_prefix(net_addr *net, int ipv4, uint value, uint len)
+{
+  if (ipv4)
+  {
+    ip4_addr addr = ip4_from_u32(0x0a000000 | (value << 1));
+    net_fill_ip4(net, ip4_and(addr, ip4_mkmask(len)), len);
+  }
+  else
+  {
+    ip6_addr addr = ip6_build(0x20010db8, value << 8, 0xaaaa5555, value << 1);
+    net_fill_ip6(net, ip6_and(addr, ip6_mkmask(len)), len);
+  }
+}
+
+static void
+check_index(const struct f_trie *trie, int ipv4)
+{
+  struct f_trie plain = *trie;
+  plain.index = NULL;
+  uint maximum = ipv4 ? 32 : 128;
+  uint count = ipv4 ? POPTRIE4_MIN_PREFIXES : POPTRIE6_MIN_PREFIXES;
+  net_addr net;
+  for (uint pos = 0; pos < count; pos++)
+  {
+    index_prefix(&net, ipv4, pos, maximum);
+    bt_assert(trie_match_net(trie, &net));
+    swap_random_bits(&net, 1);
+    bt_assert(trie_match_net(&plain, &net) == trie_match_net(trie, &net));
+  }
+
+  for (uint len = 0; len <= maximum; len++)
+    for (uint round = 0; round < 64; round++)
+    {
+      index_prefix(&net, ipv4, bt_random_n(count), len);
+      bt_assert(trie_match_net(&plain, &net) == trie_match_net(trie, &net));
+      bt_random_net(&net, ipv4 ? NET_IP4 : NET_IP6);
+      bt_assert(trie_match_net(&plain, &net) == trie_match_net(trie, &net));
+    }
+}
+
+static void
+index_patterns(struct f_trie *trie, int ipv4)
+{
+  uint maximum = ipv4 ? 32 : 128;
+  net_addr net;
+  for (uint len = 0; len < maximum; len++)
+  {
+    index_prefix(&net, ipv4, len * 29, len);
+    trie_add_prefix(trie, &net, len ? len - 1 : 0, MIN(maximum, len + 3));
+  }
+  for (uint pos = 0; pos < 256; pos++)
+  {
+    struct f_prefix pattern;
+    get_random_prefix(&pattern, !ipv4, 0);
+    trie_add_prefix(trie, &pattern.net, pattern.lo, pattern.hi);
+  }
+}
+
+static int
+t_trie_index(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+
+  for (int ipv4 = 0; ipv4 <= 1; ipv4++)
+  {
+    struct f_trie *trie = f_new_trie(tmp_linpool, 0);
+    uint threshold = ipv4 ? POPTRIE4_MIN_PREFIXES : POPTRIE6_MIN_PREFIXES;
+    uint length = ipv4 ? 32 : 128;
+    net_addr net;
+    for (uint pos = 0; pos < threshold - 1; pos++)
+    {
+      index_prefix(&net, ipv4, pos, length);
+      trie_add_prefix(trie, &net, length, length);
+    }
+    trie_index_build(trie);
+    bt_assert(!trie->index);
+    index_prefix(&net, ipv4, threshold - 1, length);
+    trie_add_prefix(trie, &net, length, length);
+    trie_index_build_limit(trie, 8);
+    bt_assert(!trie->index);
+#ifdef CONFIG_FAST_HELPERS
+    /* Limit construction to the direct table or the first IPv6 window. */
+    struct f_trie partial = *trie;
+    size_t budget = ipv4 ? (sizeof(void *) * 3u << 16) + 32 : 96;
+    trie_index_build_limit(&partial, budget);
+    bt_assert(partial.index && trie_index_size(&partial) <= budget);
+    check_index(&partial, ipv4);
+#endif
+    trie_index_build(trie);
+#ifdef CONFIG_FAST_HELPERS
+    bt_assert(trie->index);
+    bt_assert(trie_index_size(trie) <= POPTRIE_MAX_BYTES);
+#else
+    bt_assert(!trie->index);
+#endif
+    check_index(trie, ipv4);
+    index_patterns(trie, ipv4);
+    bt_assert(!trie->index);
+    trie_index_build(trie);
+    check_index(trie, ipv4);
+    tmp_flush();
+  }
+
+  bt_bird_cleanup();
+  return 1;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -868,6 +979,7 @@ main(int argc, char *argv[])
   bt_test_suite(t_trie_same, "A trie filled forward should be same with a trie filled backward.");
   bt_test_suite(t_trie_walk, "Testing TRIE_WALK() on random tries");
   bt_test_suite(t_trie_walk_to_root, "Testing TRIE_WALK_TO_ROOT() on random tries");
+  bt_test_suite(t_trie_index, "Testing the prefix index against the plain trie");
 
   // bt_test_suite(t_bench_trie_datasets_subset, "Benchmark tries from datasets by random subset of nets");
   // bt_test_suite(t_bench_trie_datasets_random, "Benchmark tries from datasets by generated addresses");

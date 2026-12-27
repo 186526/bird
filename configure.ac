@@ -289,6 +289,15 @@ AC_SUBST([iproutedir])
 DAEMON_LIBS=
 AC_SUBST(DAEMON_LIBS)
 
+m4_foreach_w([feature], [fast-helpers], [
+  AC_ARG_ENABLE(feature, AS_HELP_STRING([--disable-]feature, [disable ]feature), [],
+    [AS_VAR_SET([enable_]AS_TR_SH(feature), [yes])])
+  AS_VAR_IF([enable_]AS_TR_SH(feature), [yes],
+    [AC_DEFINE_UNQUOTED([CONFIG_]AS_TR_CPP(feature), [1], [Build ]feature)])
+  AC_SUBST([enable_]AS_TR_SH(feature))
+  AC_MSG_NOTICE(feature[: ]AS_VAR_GET([enable_]AS_TR_SH(feature)))
+])
+
 if test "$enable_libssh" != no ; then
   AC_CHECK_HEADER([libssh/libssh.h], [true], [fail=yes], [ ])
   AC_CHECK_LIB([ssh], [ssh_connect], [true], [fail=yes])

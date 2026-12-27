@@ -878,6 +878,48 @@ pm_mark(struct pm_pos *pos, int *i, int plen, int *nl, int *nh)
   *i = j;
 }
 
+#ifdef CONFIG_FAST_HELPERS
+/* Bit k denotes a reachable position just before ASN k. Sets can consume
+ * multiple mask items, so they must use the general matcher below. */
+static int
+match_sequence(const struct adata *path, const struct f_path_mask *mask)
+{
+  if (path->length < 2 || path->data[0] != AS_PATH_SEQUENCE ||
+      path->data[1] > 63 || path->length != 2u + BS * path->data[1])
+    return -1;
+
+  const byte *data = path->data + 2;
+  uint count = path->data[1];
+  u64 end = 1ULL << count;
+  u64 active = 1;
+  for (uint item = 0; item < mask->len; item++)
+  {
+    const struct f_path_mask_item *part = &mask->item[item];
+    if (part->kind == PM_ASTERISK)
+    {
+      active |= -active;
+      active &= end | (end - 1);
+      continue;
+    }
+    if (part->kind != PM_ASN && part->kind != PM_ASN_RANGE && part->kind != PM_QUESTION)
+      return -1;
+
+    u64 matches = 0;
+    for (u64 bits = active & (end - 1); bits; bits &= bits - 1)
+    {
+      uint pos = __builtin_ctzll(bits);
+      u32 asn = get_as(data + BS * pos);
+      if (part->kind == PM_QUESTION ||
+	  (part->kind == PM_ASN ? asn == part->asn : asn >= part->from && asn <= part->to))
+	matches |= 1ULL << pos;
+    }
+    active = matches << 1;
+    if (!active) return 0;
+  }
+  return !!(active & end);
+}
+#endif
+
 /* AS path matching is nontrivial. Because AS path can
  * contain sets, it is not a plain wildcard matching. A set
  * in an AS path is interpreted as it might represent any
@@ -903,6 +945,10 @@ pm_mark(struct pm_pos *pos, int *i, int plen, int *nl, int *nh)
 int
 as_path_match(const struct adata *path, const struct f_path_mask *mask)
 {
+#ifdef CONFIG_FAST_HELPERS
+  int result = match_sequence(path, mask);
+  if (result >= 0) return result;
+#endif
   struct pm_pos *pos = tmp_alloc((sizeof *pos) * (path->length / BS + 1));
 
   int plen = parse_path(path, pos);

@@ -12,6 +12,92 @@
 #include "filter/filter.h"
 #include "filter/data.h"
 
+#ifdef CONFIG_FAST_HELPERS
+struct f_tree_index {
+  uint base, size, ranges;
+  bool dense;
+  const struct f_tree *entries[];
+};
+
+static inline uint
+tree_hash(const struct f_val *key)
+{
+  if (key->type == T_EC) return u64_hash(key->val.ec);
+  if (key->type == T_LC)
+  {
+    lcomm lc = key->val.lc;
+    return u64_hash(((u64) lc.asn << 32) | lc.ldp1) ^ u32_hash(lc.ldp2);
+  }
+  uint hash = u32_hash(key->val.i);
+  return hash ^ (hash >> 16);
+}
+
+static struct f_tree_index *
+index_tree(struct f_tree **nodes, uint count)
+{
+  if (count < 8 || count > (1u << 20)) return NULL;
+  enum f_type type = nodes[0]->from.type;
+  if (type != T_INT && type != T_PAIR && type != T_QUAD && type != T_EC && type != T_LC)
+    return NULL;
+
+  uint ranges = 0;
+  for (uint pos = 0; pos < count; pos++)
+  {
+    const struct f_tree *node = nodes[pos];
+    if (node->from.type != type || node->to.type != type) return NULL;
+    ranges += !!val_compare(&node->from, &node->to);
+  }
+  uint size = 1;
+  while (size < 2 * (count - ranges)) size *= 2;
+  uint base = type == T_INT ? nodes[0]->from.val.i : 0;
+  bool dense = type == T_INT && !ranges && nodes[count-1]->to.val.i - base < 2 * count;
+  if (dense) size = nodes[count-1]->to.val.i - base + 1;
+  struct f_tree_index *index = cfg_allocz(sizeof(*index) + (size + ranges) * sizeof(nodes[0]));
+  *index = (struct f_tree_index) { base, size, ranges, dense };
+  uint range = size;
+  for (uint pos = 0; pos < count; pos++)
+  {
+    const struct f_tree *node = nodes[pos];
+    if (val_compare(&node->from, &node->to))
+      index->entries[range++] = node;
+    else
+    {
+      uint slot = dense ? node->from.val.i - base : tree_hash(&node->from) & (size - 1);
+      while (index->entries[slot]) slot = (slot + 1) & (size - 1);
+      index->entries[slot] = node;
+    }
+  }
+  return index;
+}
+
+static const struct f_tree *
+find_indexed(const struct f_tree_index *index, const struct f_val *key)
+{
+  if (index->dense)
+  {
+    uint slot = key->val.i - index->base;
+    return slot < index->size ? index->entries[slot] : NULL;
+  }
+  uint slot = tree_hash(key) & (index->size - 1);
+  while (index->entries[slot])
+  {
+    const struct f_tree *node = index->entries[slot];
+    if (!val_compare(&node->from, key)) return node;
+    slot = (slot + 1) & (index->size - 1);
+  }
+  uint low = index->size, high = low + index->ranges;
+  while (low < high)
+  {
+    uint mid = (low + high) / 2;
+    const struct f_tree *node = index->entries[mid];
+    if (val_compare(&node->from, key) > 0) high = mid;
+    else if (val_compare(&node->to, key) < 0) low = mid + 1;
+    else return node;
+  }
+  return NULL;
+}
+#endif
+
 /**
  * find_tree
  * @t: tree to search in
@@ -29,6 +115,10 @@ find_tree(const struct f_tree *t, const struct f_val *val)
 {
   if (!t)
     return NULL;
+#ifdef CONFIG_FAST_HELPERS
+  if (t->index && t->from.type == val->type)
+    return find_indexed(t->index, val);
+#endif
   if ((val_compare(&(t->from), val) != 1) &&
       (val_compare(&(t->to), val) != -1))
     return t;
@@ -147,6 +237,9 @@ build_tree(struct f_tree *from, bool merge)
   }
 
   root = build_tree_rec(buf, 0, wpos + 1);
+#ifdef CONFIG_FAST_HELPERS
+  root->index = index_tree(buf, wpos + 1);
+#endif
 
 done:
   if (len > 1024)

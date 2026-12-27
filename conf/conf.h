@@ -18,6 +18,7 @@
 
 /* Configuration structure */
 struct config {
+  size_t prefix_index_bytes;
   pool *pool;				/* Pool the configuration is stored in */
   linpool *mem;				/* Linear pool containing configuration data */
   list protos;				/* Configured protocol instances (struct proto_config) */

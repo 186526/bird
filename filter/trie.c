@@ -114,6 +114,7 @@
 #include "conf/conf.h"
 #include "filter/filter.h"
 #include "filter/data.h"
+#include "lib/poptrie.h"
 
 
 /*
@@ -435,6 +436,10 @@ trie_add_prefix(struct f_trie *t, const net_addr *net, uint l, uint h)
 
   DBG("\nInsert net %N (%u-%u)\n", net, l, h);
 
+  /* The index is bound to the exact set, any change drops it */
+  t->index = NULL;
+  t->entry_count++;
+
   if (l == 0)
     t->zero = 1;
 
@@ -504,6 +509,11 @@ trie_match_net4(const struct f_trie *t, ip4_addr px, uint plen)
   uint local = trie_local_mask4(px, plen, nlen);
   const struct f_trie_node4 *n = &t->root.v4;
 
+#ifdef CONFIG_FAST_HELPERS
+  if (t->index && (plen >= 16) && poptrie4_lookup(t->index, px, plen, &n))
+    return 1;
+#endif
+
   while (n)
   {
     /* We are out of path */
@@ -539,6 +549,11 @@ trie_match_net6(const struct f_trie *t, ip6_addr px, uint plen)
   uint nlen = ROUND_DOWN_POW2(plen, TRIE_STEP);
   uint local = trie_local_mask6(px, plen, nlen);
   const struct f_trie_node6 *n = &t->root.v6;
+
+#ifdef CONFIG_FAST_HELPERS
+  if (t->index && (plen >= 12) && poptrie6_lookup(t->index, px, plen, &n))
+    return 1;
+#endif
 
   while (n)
   {
