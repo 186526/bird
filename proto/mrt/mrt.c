@@ -42,10 +42,13 @@
 #include <unistd.h>
 #include <limits.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
 
 #include "mrt.h"
 
 #include "nest/cli.h"
+#include "lib/aux_worker.h"
 #include "filter/filter.h"
 #include "proto/bgp/bgp.h"
 #include "sysdep/unix/unix.h"
@@ -96,7 +99,7 @@ mrt_buffer_grow(buffer *b, size_t n)
 static inline void
 mrt_buffer_need(buffer *b, size_t n)
 {
-  if (b->pos + n > b->end)
+  if (n > (size_t) (b->end - b->pos))
     mrt_buffer_grow(b, n);
 }
 
@@ -154,10 +157,8 @@ mrt_put_data(buffer *b, const void *src, size_t n)
 }
 
 static void
-mrt_init_message(buffer *b, u16 type, u16 subtype)
+mrt_begin_message(buffer *b, u16 type, u16 subtype)
 {
-  /* Reset buffer */
-  mrt_buffer_flush(b);
   mrt_buffer_need(b, MRT_HDR_LENGTH);
 
   /* Prepare header */
@@ -167,6 +168,22 @@ mrt_init_message(buffer *b, u16 type, u16 subtype)
 
   /* Message length, will be fixed later */
   mrt_put_u32_(b, 0);
+}
+
+static int
+mrt_write(int fd, const byte *data, uint length, uint *written)
+{
+  while (*written < length)
+  {
+    ssize_t result = write(fd, data + *written, length - *written);
+    if (result > 0)
+      *written += result;
+    else if (!result)
+      return EIO;
+    else if (errno != EINTR)
+      return errno;
+  }
+  return 0;
 }
 
 static void
@@ -181,8 +198,154 @@ mrt_dump_message(buffer *b, int fd)
   if (fd < 0)
     return;
 
-  if (write(fd, b->start, len) < 0)
-    log(L_ERR "Write to MRT file failed: %m"); /* TODO: name of file */
+  uint written = 0;
+  int error = mrt_write(fd, b->start, len, &written);
+  if (error)
+    log(L_ERR "Write to MRT file failed: %M", error);
+}
+
+/* Table dumps have at most one outstanding append. The worker owns a
+ * duplicated fd and a byte snapshot, never a route or a pool allocation. */
+#define MRT_CHUNK (64u << 10)
+
+struct mrt_stream {
+  struct mrt_table_dump_state dump;
+  struct mrt_append *pending;
+  timer *retry;
+  btime blocked_since, deadline;
+  uint written, examined;
+  int error;
+  net_addr_union prefix;
+  u32 next_id;
+  byte resume;
+};
+
+struct mrt_append {
+  struct aux_job job;
+  struct mrt_stream *stream;	/* Only accessed by main loop */
+  int fd, error;
+  uint length, written;
+  byte data[];
+};
+
+static struct mrt_stream *
+mrt_stream(struct mrt_table_dump_state *dump)
+{
+  return SKIP_BACK(struct mrt_stream, dump, dump);
+}
+
+static void
+mrt_wake(struct mrt_table_dump_state *dump)
+{
+  if (dump->cli)
+  {
+    dump->cli->suspended = 0;
+    ev_schedule(dump->cli->event);
+  }
+  else
+    ev_schedule(dump->proto->event);
+}
+
+static void
+mrt_retry(timer *retry)
+{
+  mrt_wake(retry->data);
+}
+
+static void
+mrt_write_done(struct mrt_stream *stream, int error, uint written)
+{
+  struct mrt_table_dump_state *dump = &stream->dump;
+  if (error == EAGAIN)
+  {
+    btime now = current_time_now();
+    if (written || !stream->blocked_since)
+      stream->blocked_since = now;
+    stream->written += written;
+    if (now - stream->blocked_since < 10 S_)
+    {
+      if (!stream->retry)
+        stream->retry = tm_new_init(dump->pool, mrt_retry, dump, 0, 0);
+      tm_start(stream->retry, 10 MS_);
+      if (dump->cli)
+        dump->cli->suspended = 1;
+      return;
+    }
+    error = ETIMEDOUT;
+  }
+  stream->error = error;
+  stream->written = 0;
+  stream->blocked_since = 0;
+  mrt_buffer_flush(&dump->buf);
+}
+
+#if defined(CONFIG_AUX_WORKERS) && defined(CONFIG_MEMORY_OPTIMIZATIONS)
+static void
+mrt_append_work(struct aux_job *job)
+{
+  struct mrt_append *append = (void *) job;
+  append->error = mrt_write(append->fd, append->data, append->length, &append->written);
+}
+
+static void
+mrt_append_finish(struct aux_job *job)
+{
+  struct mrt_append *append = (void *) job;
+  struct mrt_stream *stream = append->stream;
+  close(append->fd);
+  if (stream)
+  {
+    stream->pending = NULL;
+    mrt_write_done(stream, append->error, append->written);
+    if (!stream->retry || !tm_active(stream->retry))
+      mrt_wake(&stream->dump);
+  }
+  free(append);
+}
+
+static int
+mrt_submit(struct mrt_stream *stream, byte *data, uint length)
+{
+  int fd = fcntl(stream->dump.fd, F_DUPFD_CLOEXEC, 0);
+  if (fd < 0)
+    return 0;
+
+  size_t bytes = sizeof(struct mrt_append) + length;
+  struct mrt_append *append = xmalloc(bytes);
+  *append = (struct mrt_append) {
+    .job = { .work = mrt_append_work, .finish = mrt_append_finish, .bytes = bytes },
+    .fd = fd, .length = length, .stream = stream, .error = ECANCELED,
+  };
+  memcpy(append->data, data, length);
+  if (!aux_submit(&append->job))
+  {
+    close(fd);
+    free(append);
+    return 0;
+  }
+  stream->pending = append;
+  if (stream->dump.cli)
+    stream->dump.cli->suspended = 1;
+  return 1;
+}
+#endif
+
+static int
+mrt_flush_chunk(struct mrt_stream *stream)
+{
+  struct mrt_table_dump_state *dump = &stream->dump;
+  byte *data = dump->buf.start + stream->written;
+  uint length = dump->buf.pos - data;
+  if (!length)
+    return 1;
+#if defined(CONFIG_AUX_WORKERS) && defined(CONFIG_MEMORY_OPTIMIZATIONS)
+  if (!stream->blocked_since && mrt_submit(stream, data, length))
+    return 0;
+#endif
+  uint written = 0;
+  int error = mrt_write(dump->fd, data, length, &written);
+  mrt_write_done(stream, error, written);
+  return !error;
 }
 
 static int
@@ -280,10 +443,14 @@ mrt_open_file(struct mrt_table_dump_state *s)
     return 0;
   }
 
-  s->file = rf_open(s->pool, name, "a");
+  int fd = open(name, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666);
+  if (fd >= 0)
+    s->file = rf_fdopen(s->pool, fd, "a");
   if (!s->file)
   {
     mrt_log(s, "Unable to open MRT file '%s': %m", name);
+    if (fd >= 0)
+      close(fd);
     return 0;
   }
 
@@ -362,7 +529,7 @@ mrt_peer_table_entry(struct mrt_table_dump_state *s, u32 peer_id, u32 peer_as, i
 static void
 mrt_peer_table_dump(struct mrt_table_dump_state *s)
 {
-  mrt_init_message(&s->buf, MRT_TABLE_DUMP_V2, MRT_PEER_INDEX_TABLE);
+  mrt_begin_message(&s->buf, MRT_TABLE_DUMP_V2, MRT_PEER_INDEX_TABLE);
   mrt_peer_table_header(s, config->router_id, s->table->name);
 
   /* 0 is fake peer for non-BGP routes */
@@ -381,7 +548,7 @@ mrt_peer_table_dump(struct mrt_table_dump_state *s)
   /* Fix Peer Count */
   put_u16(s->buf.start + s->peer_count_offset, s->peer_count);
 
-  mrt_dump_message(&s->buf, s->fd);
+  put_u32(s->buf.start + 8, mrt_buffer_pos(&s->buf) - MRT_HDR_LENGTH);
 }
 
 static void
@@ -446,12 +613,13 @@ mrt_rib_table_entry_bgp_attrs(struct mrt_table_dump_state *s, rte *r)
 
   mrt_buffer_need(b, MRT_ATTR_BUFFER_SIZE);
   byte *pos = b->pos;
+  byte *limit = pos + UINT16_MAX;
 
   s->bws->mp_reach = !s->ipv4;
   s->bws->mp_next_hop = NULL;
 
   /* Encode BGP attributes */
-  int len = bgp_encode_attrs(s->bws, eattrs, pos, b->end);
+  int len = bgp_encode_attrs(s->bws, eattrs, pos, limit);
   if (len < 0)
     goto fail;
   pos += len;
@@ -459,7 +627,7 @@ mrt_rib_table_entry_bgp_attrs(struct mrt_table_dump_state *s, rte *r)
   /* Encode IPv6 next hop separately as fake MP_REACH_NLRI attribute */
   if (s->bws->mp_next_hop)
   {
-    len = bgp_encode_mp_reach_mrt(s->bws, s->bws->mp_next_hop, pos, b->end - pos);
+    len = bgp_encode_mp_reach_mrt(s->bws, s->bws->mp_next_hop, pos, limit - pos);
     if (len < 0)
       goto fail;
     pos += len;
@@ -511,54 +679,86 @@ mrt_rib_table_entry(struct mrt_table_dump_state *s, rte *r)
   s->entry_count++;
 }
 
-static void
-mrt_rib_table_dump(struct mrt_table_dump_state *s, net *n, int add_path)
+static int
+mrt_yield(struct mrt_stream *stream)
 {
-  s->add_path = s->bws->add_path = add_path;
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  if (mrt_buffer_pos(&stream->dump.buf) >= MRT_CHUNK)
+    return 1;
+#endif
+#ifdef CONFIG_CLI_SCHEDULING
+  if (stream->examined >= 4096 ||
+      (!(stream->examined & 31) && current_time_now() >= stream->deadline))
+    return 1;
+#endif
+  return stream->dump.max <= 0;
+}
 
-  int subtype = s->ipv4 ?
+static void
+mrt_dump_path(struct mrt_table_dump_state *dump, rte *route)
+{
+  /* Suppressed routes remain visible to MRT; filtered routes do not. */
+  if (rte_is_filtered(route))
+    return;
+  if (!dump->always_add_path && (!route->src->private_id != !dump->add_path))
+  {
+    dump->want_add_path = 1;
+    return;
+  }
+
+  rte *result = route;
+  if (f_run(dump->filter, &result, dump->linpool, 0) <= F_ACCEPT)
+  {
+    mrt_rib_table_entry(dump, result);
+    dump->max--;
+  }
+  if (result != route)
+    rte_free(result);
+  lp_flush(dump->linpool);
+}
+
+static void
+mrt_rib_table_dump(struct mrt_table_dump_state *dump, net *network, int add_path)
+{
+  struct mrt_stream *stream = mrt_stream(dump);
+  dump->add_path = dump->bws->add_path = add_path;
+  int subtype = dump->ipv4 ?
     (!add_path ? MRT_RIB_IPV4_UNICAST : MRT_RIB_IPV4_UNICAST_ADDPATH) :
     (!add_path ? MRT_RIB_IPV6_UNICAST : MRT_RIB_IPV6_UNICAST_ADDPATH);
 
-  mrt_init_message(&s->buf, MRT_TABLE_DUMP_V2, subtype);
-  mrt_rib_table_header(s, n->n.addr);
-
-  rte *rt, *rt0;
-  for (rt0 = n->routes; rt = rt0; rt0 = rt0->next)
+  uint start = mrt_buffer_pos(&dump->buf);
+  mrt_begin_message(&dump->buf, MRT_TABLE_DUMP_V2, subtype);
+  mrt_rib_table_header(dump, network->n.addr);
+  rte *route = network->routes;
+  if (stream->resume)
   {
-    if (rte_is_filtered(rt))
-      continue;
-
-    /* Skip routes that should be reported in the other phase */
-    if (!s->always_add_path && (!rt->src->private_id != !s->add_path))
-    {
-      s->want_add_path = 1;
-      continue;
-    }
-
-    if (f_run(s->filter, &rt, s->linpool, 0) <= F_ACCEPT)
-      mrt_rib_table_entry(s, rt);
-
-    if (rt != rt0)
-      rte_free(rt);
-
-    lp_flush(s->linpool);
+    while (route && route->id != stream->next_id)
+      route = route->next;
+    stream->resume = 0;
   }
 
-  /* Fix Entry Count */
-  put_u16(s->buf.start + s->entry_count_offset, s->entry_count);
+  for (; route; route = route->next)
+  {
+    stream->examined++;
+    mrt_dump_path(dump, route);
+    if (route->next && mrt_yield(stream))
+    {
+      net_copy(&stream->prefix.n, network->n.addr);
+      stream->next_id = route->next->id;
+      stream->resume = 1;
+      break;
+    }
+  }
 
-  /* Update max counter */
-  s->max -= 1 + s->entry_count;
-
-  /* Skip empty entries */
-  if (!s->entry_count)
+  if (!dump->entry_count)
+  {
+    dump->buf.pos = dump->buf.start + start;
     return;
-
-  s->seqnum++;
-  mrt_dump_message(&s->buf, s->fd);
+  }
+  put_u16(dump->buf.start + dump->entry_count_offset, dump->entry_count);
+  put_u32(dump->buf.start + start + 8, mrt_buffer_pos(&dump->buf) - start - MRT_HDR_LENGTH);
+  dump->seqnum++;
 }
-
 
 /*
  *	MRT Table Dump: main logic
@@ -568,7 +768,8 @@ static struct mrt_table_dump_state *
 mrt_table_dump_init(pool *pp)
 {
   pool *pool = rp_new(pp, "MRT Table Dump");
-  struct mrt_table_dump_state *s = mb_allocz(pool, sizeof(struct mrt_table_dump_state));
+  struct mrt_stream *stream = mb_allocz(pool, sizeof(*stream));
+  struct mrt_table_dump_state *s = &stream->dump;
 
   s->pool = pool;
   s->linpool = lp_new(pool);
@@ -587,6 +788,9 @@ mrt_table_dump_init(pool *pp)
 static void
 mrt_table_dump_free(struct mrt_table_dump_state *s)
 {
+  if (mrt_stream(s)->pending)
+    mrt_stream(s)->pending->stream = NULL;
+
   if (s->table_open)
     FIB_ITERATE_UNLINK(&s->fit, &s->table->fib);
 
@@ -602,56 +806,84 @@ mrt_table_dump_free(struct mrt_table_dump_state *s)
 }
 
 
+static void
+mrt_scan(struct mrt_stream *stream)
+{
+  struct mrt_table_dump_state *dump = &stream->dump;
+  struct fib *fib = &dump->table->fib;
+  FIB_ITERATE_START(fib, &dump->fit, net, network)
+  {
+    if (mrt_yield(stream))
+    {
+      FIB_ITERATE_PUT(&dump->fit);
+      return;
+    }
+
+    /* fit_get() can advance past a deleted network between steps. */
+    if (!stream->resume || !net_equal(&stream->prefix.n, network->n.addr))
+    {
+      stream->resume = 0;
+      dump->add_path = dump->want_add_path = dump->always_add_path;
+    }
+    if (!network->routes)
+      stream->examined++;
+    if (!dump->add_path)
+      mrt_rib_table_dump(dump, network, 0);
+    if (!stream->resume && dump->want_add_path)
+      mrt_rib_table_dump(dump, network, 1);
+    if (stream->resume)
+    {
+      FIB_ITERATE_PUT(&dump->fit);
+      return;
+    }
+  }
+  FIB_ITERATE_END;
+  dump->table_open = 0;
+  stream->resume = 0;
+}
+
 static int
 mrt_table_dump_step(struct mrt_table_dump_state *s)
 {
-  struct bgp_write_state bws = {
-    .as4_session = 1,
-    .ignore_non_bgp_attrs = 1,
-  };
-
-  s->max = 2048;
+  struct mrt_stream *stream = mrt_stream(s);
+  struct bgp_write_state bws = { .as4_session = 1, .ignore_non_bgp_attrs = 1 };
   s->bws = &bws;
-
-  if (s->table_open)
-    goto step;
-
-  while (mrt_next_table(s))
+#ifdef CONFIG_CLI_SCHEDULING
+  stream->deadline = current_time_now() + 5 MS_;
+  s->max = 256;
+#else
+  s->max = 2048;
+#endif
+  stream->examined = 0;
+  if (stream->error)
   {
-    if (!mrt_open_file(s))
-      continue;
+    mrt_log(s, "Write to MRT file '%s' failed: %M", s->filename, stream->error);
+    return 1;
+  }
 
-    mrt_peer_table_dump(s);
-
-    FIB_ITERATE_INIT(&s->fit, &s->table->fib);
-    s->table_open = 1;
-
-  step:
-    FIB_ITERATE_START(&s->table->fib, &s->fit, net, n)
-    {
-      if (s->max < 0)
-      {
-	FIB_ITERATE_PUT(&s->fit);
-	return 0;
-      }
-
-      /* With Always ADD_PATH option, we jump directly to second phase */
-      s->want_add_path = s->always_add_path;
-
-      if (s->want_add_path == 0)
-	mrt_rib_table_dump(s, n, 0);
-
-      if (s->want_add_path == 1)
-	mrt_rib_table_dump(s, n, 1);
-    }
-    FIB_ITERATE_END;
-    s->table_open = 0;
-
+  /* Retry a partial nonblocking write before advancing the table cursor. */
+  if (stream->blocked_since && !mrt_flush_chunk(stream))
+    return 0;
+  if (s->file && !s->table_open)
+  {
     mrt_close_file(s);
     mrt_peer_table_flush(s);
   }
+  if (!s->table_open)
+  {
+    do
+      if (!mrt_next_table(s))
+        return 1;
+    while (!mrt_open_file(s));
 
-  return 1;
+    mrt_peer_table_dump(s);
+    FIB_ITERATE_INIT(&s->fit, &s->table->fib);
+    s->table_open = 1;
+  }
+
+  mrt_scan(stream);
+  mrt_flush_chunk(stream);
+  return 0;
 }
 
 static void
@@ -694,7 +926,9 @@ mrt_event(void *P)
 
   if (!mrt_table_dump_step(p->table_dump))
   {
-    ev_schedule(p->event);
+    struct mrt_stream *stream = mrt_stream(p->table_dump);
+    if (!stream->pending && (!stream->retry || !tm_active(stream->retry)))
+      ev_schedule_work(p->event);
     return;
   }
 
@@ -815,7 +1049,8 @@ mrt_dump_bgp_message(struct mrt_bgp_data *d)
   };
 
   buffer *b = mrt_bgp_buffer();
-  mrt_init_message(b, MRT_BGP4MP, subtypes[d->as4 + 4*d->add_path]);
+  mrt_buffer_flush(b);
+  mrt_begin_message(b, MRT_BGP4MP, subtypes[d->as4 + 4*d->add_path]);
   mrt_bgp_header(b, d);
   mrt_put_data(b, d->message, d->msg_len);
   mrt_dump_message(b, config->mrtdump_file);
@@ -834,7 +1069,8 @@ mrt_dump_bgp_state_change(struct mrt_bgp_data *d)
   d->as4 = 1;
 
   buffer *b = mrt_bgp_buffer();
-  mrt_init_message(b, MRT_BGP4MP, MRT_BGP4MP_STATE_CHANGE_AS4);
+  mrt_buffer_flush(b);
+  mrt_begin_message(b, MRT_BGP4MP, MRT_BGP4MP_STATE_CHANGE_AS4);
   mrt_bgp_header(b, d);
   mrt_put_u16(b, states[d->old_state]);
   mrt_put_u16(b, states[d->new_state]);

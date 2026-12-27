@@ -223,7 +223,8 @@ void
 cli_written(cli *c)
 {
   cli_free_out(c);
-  ev_schedule(c->event);
+  if (!c->suspended)
+    ev_schedule(c->event);
 }
 
 
@@ -286,6 +287,8 @@ cli_event(void *data)
 
   if (c->tx_pos)
     ;
+  else if (c->suspended)
+    return;
   else if (c->cont)
     c->cont(c);
   else

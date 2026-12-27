@@ -35,6 +35,7 @@ typedef struct cli {
   byte *rx_buf, *rx_pos;		/* sysdep */
   struct timer *write_timer;
   byte rx_closed;
+  byte suspended;			/* Continuation awaits asynchronous I/O */
   struct cli_out *tx_buf, *tx_pos, *tx_write;
   event *event;
   void (*cont)(struct cli *c);
