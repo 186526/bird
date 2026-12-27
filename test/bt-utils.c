@@ -25,6 +25,7 @@
 #include "nest/locks.h"
 
 #include "filter/filter.h"
+#include "filter/compiler.h"
 
 #define BETWEEN(a, b, c)  (((a) >= (b)) && ((a) <= (c)))
 
@@ -74,6 +75,7 @@ bt_bird_init(void)
 
 void bt_bird_cleanup(void)
 {
+  fc_stop();
   for (int i = 0; i < PROTOCOL__MAX; i++)
     class_to_protocol[i] = NULL;
 
