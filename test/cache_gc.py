@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Drop unused recursive next hops without losing the live dependency."""
+"""Check recursive next hops and, with --neighbors, a direct BGP gateway."""
+import argparse
 from ipaddress import IPv4Address
 from pathlib import Path
 import re
@@ -88,6 +89,58 @@ def run(root, home):
         stop(proc)
 
 
+def check_neighbors(lab):
+    from bgp_preencode import config, prefixes
+
+    sender, receiver = lab.node("sender"), lab.node("receiver")
+    lab.link(sender, receiver, ("192.0.2.1/24", "192.0.2.2/24"))
+    sender.start("new", config(1, 4).replace(
+        "export filter {", "export filter { bgp_next_hop = 192.0.2.33;"))
+    receiver.start("new", config(2, 4))
+    lab.wait_up(receiver, "session1", "Established")
+    expected = prefixes(4)
+
+    def routes():
+        return set(receiver.routes("table master4 protocol session1"))
+
+    def neighbors(name):
+        output = Path(receiver.path(name))
+        receiver.cli(f'dump neighbors "{output}"')
+        data = output.read_text()
+        check(re.search(r"192\.0\.2\.1 .*STICKY", data), data)
+        return data
+
+    lab.wait(lambda: routes() == expected, 10, "BGP announcements")
+    check("192.0.2.33" in neighbors("before"), "missing direct gateway probe")
+    # The collector examines 16 of 256 buckets each second.
+    time.sleep(17)
+    check("192.0.2.33" not in neighbors("after"), "stale gateway probe")
+    check(routes() == expected, "BGP routes changed during neighbor sweep")
+    sender.cli("disable source_routes")
+    lab.wait(lambda: not routes(), 5, "BGP withdrawals")
+    sender.cli("enable source_routes")
+    lab.wait(lambda: routes() == expected, 10, "BGP readvertisements")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", nargs="?", type=Path, default=Path.cwd())
+    parser.add_argument("--neighbors", action="store_true")
+    args = parser.parse_args()
+    root = args.build.resolve()
+    if args.neighbors:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "BIRD2-Rust/tests/interop"))
+        import netlab
+        netlab.enter_namespace()
+        lab = netlab.Lab({"new": root / "bird"})
+        try:
+            check_neighbors(lab)
+        finally:
+            lab.close()
+    else:
+        with tempfile.TemporaryDirectory() as directory:
+            run(root, Path(directory))
+
+
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as directory:
-        run(Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve(), Path(directory))
+    main()
