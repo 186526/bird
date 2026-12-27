@@ -132,6 +132,7 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d, uint verdict)
   int pass = 0;
 
   int primary = n->routes && !rte_is_damped(n->routes);
+  net_addr *resume_addr = d->resume_net;
 
   e = n->routes;
   if (d->resume_net)
@@ -148,8 +149,12 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d, uint verdict)
     {
       if (e != n->routes && rt_show_yield(d))
       {
-	d->resume_net = lp_alloc(c->parser_pool, n->n.addr->length);
-	net_copy(d->resume_net, n->n.addr);
+	if (!resume_addr)
+	{
+	  resume_addr = lp_alloc(c->parser_pool, n->n.addr->length);
+	  net_copy(resume_addr, n->n.addr);
+	}
+	d->resume_net = resume_addr;
 	d->resume_id = e->id;
 	d->resume_first = first;
 	d->resume_show = first_show;
@@ -294,6 +299,40 @@ rt_show_batch(struct cli *c, struct rt_show_data *d, rte **routes, uint count)
     rt_show_net(c, routes[pos]->net, d, pos < done ? results[pos] : BIRD_FC_CONTINUE);
 }
 
+static int
+rt_show_exact(struct cli *c, struct rt_show_data *d)
+{
+  rtable *table = d->tab->table;
+  d->kernel = rt_show_get_kernel(d);
+
+  /* Keep the original longest match across yields, even if the table changes. */
+  net *match;
+  if (d->resume_net)
+    match = net_find(table, d->resume_net);
+  else if (d->addr_mode == RSD_ADDR_FOR)
+    match = net_route(table, d->addr);
+  else
+    match = net_find(table, d->addr);
+
+  if (match)
+    rt_show_net(c, match, d, BIRD_FC_CONTINUE);
+  else
+    d->resume_net = NULL;
+
+  if (d->resume_net)
+    return 0;
+
+  d->tab = NODE_NEXT(d->tab);
+  if (NODE_VALID(d->tab))
+    return 0;
+
+  if (d->rt_counter)
+    cli_printf(c, 0, "");
+  else
+    cli_printf(c, 8001, "Network not found");
+  return 1;
+}
+
 static void
 rt_show_cont(struct cli *c)
 {
@@ -315,6 +354,13 @@ rt_show_cont(struct cli *c)
   if (d->running_on_config && (d->running_on_config != config))
   {
     cli_printf(c, 8004, "Stopped due to reconfiguration");
+    goto done;
+  }
+
+  if (d->addr && (d->addr_mode != RSD_ADDR_IN))
+  {
+    if (!rt_show_exact(c, d))
+      return;
     goto done;
   }
 
@@ -545,7 +591,6 @@ void
 rt_show(struct rt_show_data *d)
 {
   struct rt_show_data_rtable *tab;
-  net *n;
 
   /* Filtered and damped routes are neither exported nor have sensible ordering */
   int invalid = d->filtered || d->damped;
@@ -555,46 +600,23 @@ rt_show(struct rt_show_data *d)
 
   rt_show_prepare_tables(d);
 
-  if (!d->addr || (d->addr_mode == RSD_ADDR_IN))
+  WALK_LIST(tab, d->tables)
+    rt_lock_table(tab->table);
+
+  /* There is at least one table */
+  d->tab = HEAD(d->tables);
+  if ((!d->addr || (d->addr_mode == RSD_ADDR_IN)) &&
+      new_config->filter_roots && d->filter == new_config->filter_roots)
   {
-    WALK_LIST(tab, d->tables)
-      rt_lock_table(tab->table);
-
-    /* There is at least one table */
-    d->tab = HEAD(d->tables);
-    if (new_config->filter_roots && d->filter == new_config->filter_roots)
-    {
-      d->query_config = cfg_allocz(sizeof(struct config));
-      d->query_config->mem = this_cli->parser_pool;
-      d->query_config->filter_roots = new_config->filter_roots;
-      d->query_config->compiler_name = config->compiler_name;
-      d->query_config->compiler_options = config->compiler_options;
-      d->query_config->compiler_mode = config->compiler_mode;
-      fc_commit(d->query_config);
-    }
-    this_cli->cont = rt_show_cont;
-    this_cli->cleanup = rt_show_cleanup;
-    this_cli->rover = d;
+    d->query_config = cfg_allocz(sizeof(struct config));
+    d->query_config->mem = this_cli->parser_pool;
+    d->query_config->filter_roots = new_config->filter_roots;
+    d->query_config->compiler_name = config->compiler_name;
+    d->query_config->compiler_options = config->compiler_options;
+    d->query_config->compiler_mode = config->compiler_mode;
+    fc_commit(d->query_config);
   }
-  else
-  {
-    WALK_LIST(tab, d->tables)
-    {
-      d->tab = tab;
-      d->kernel = rt_show_get_kernel(d);
-
-      if (d->addr_mode == RSD_ADDR_FOR)
-	n = net_route(tab->table, d->addr);
-      else
-	n = net_find(tab->table, d->addr);
-
-      if (n)
-	rt_show_net(this_cli, n, d, BIRD_FC_CONTINUE);
-    }
-
-    if (d->rt_counter)
-      cli_msg(0, "");
-    else
-      cli_msg(8001, "Network not found");
-  }
+  this_cli->cont = rt_show_cont;
+  this_cli->cleanup = rt_show_cleanup;
+  this_cli->rover = d;
 }
