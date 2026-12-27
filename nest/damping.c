@@ -289,21 +289,24 @@ dhist_unsuppress(struct damping *d, struct dhistory *h)
   dhist_enqueue(d, h);
 }
 
+struct damping_charge {
+  btime now;
+  double sum;
+  byte flap;
+  byte suppress;
+};
+
 static void
-dhist_charge(struct damping *d, struct dhistory *h, btime now, u32 penalty)
+dhist_charge(struct damping *d, struct dhistory *h, const struct damping_charge *charge)
 {
   dq_remove(d, h);
 
-  /* Compared before the limitation to the ceiling, as the threshold may be equal to it */
-  double sum = damping_decay(d->cf, h->penalty, now - h->updated) + penalty;
-  int was_suppressed = h->suppressed;
-  h->suppressed = h->suppressed || (penalty && (sum > (double) d->cf->suppress));
-  if (h->suppressed && !was_suppressed)
+  if (charge->suppress && !h->suppressed)
     d->suppressed_count++;
-
-  h->penalty = MIN(sum, damping_ceiling(d->cf));
-  h->updated = now;
-  h->flaps += !!penalty;
+  h->suppressed = charge->suppress;
+  h->penalty = MIN(charge->sum, damping_ceiling(d->cf));
+  h->updated = charge->now;
+  h->flaps += charge->flap;
   dhist_enqueue(d, h);
 }
 
@@ -447,71 +450,102 @@ damping_counts_as_withdraw(struct channel *c, rte *r)
 }
 
 
-struct dupd_result
-{
-  int suppressed;
-  int was_suppressed;
+struct damping_event {
+  const net_addr *network;
+  struct rte_src *source;
+  rte *route;
+  u64 fingerprint;
+  byte withdrawn;
 };
 
-static struct dupd_result
-damping_update(struct damping *d, btime now, struct rte_src *src, const net_addr *net,
-	       int withdrawn, u64 hash)
+static int
+damping_limit_blocks(const struct channel_limit *limit, u32 count)
 {
-  struct dhistory *h = dhist_find(d, src, net);
-  h = dhist_catch_up(d, now, h);
-  struct dupd_result res = { .was_suppressed = h && h->suppressed };
-  int keep = 0;
-  u32 penalty = 0;
+  return limit->action && limit->action != PLA_WARN &&
+    ((limit->state == PLS_BLOCKED) || (count >= limit->limit));
+}
 
-  if (!withdrawn)
-    {
-      struct dannounced *a = dannounced_get(d, src, net);
-      if (a)
-	{
-	  if (a->attr_hash == hash)
-	    goto done;
-	  a->attr_hash = hash;
-	  penalty = d->cf->change_penalty;
-	}
-      else
-	{
-	  dannounced_set(d, src, net, hash);
-	  if (h && h->withdrawn)
-	    penalty = d->cf->readvertise_penalty;
-	}
-    }
+/* rte_recalculate() still owns limit notifications and route accounting.
+ * Only look up the old route when a limit could actually reject this update. */
+static int
+damping_refuses_update(struct channel *channel, rte *route, int suppressed)
+{
+  if (!route || (rte_is_filtered(route) && !channel->in_keep_filtered))
+    return 0;
+
+  const struct proto_stats *stats = &channel->stats;
+  u32 received = stats->imp_routes + stats->filt_routes + stats->damped_routes;
+  int refuse_receive = !channel->in_table && damping_limit_blocks(&channel->rx_limit, received);
+  int refuse_import = !suppressed && !rte_is_filtered(route) &&
+    damping_limit_blocks(&channel->in_limit, stats->imp_routes);
+  if (!refuse_receive && !refuse_import)
+    return 0;
+
+  net *network = net_find(channel->table, route->net->n.addr);
+  rte *old = network ? rte_find(network, route->src) : NULL;
+  return (refuse_receive && !old) || (refuse_import && !rte_is_valid(old));
+}
+
+static u32
+damping_penalty(const struct damping_config *cf, const struct damping_event *event,
+                const struct dannounced *known, const struct dhistory *history)
+{
+  if (event->withdrawn)
+    return known ? cf->withdraw_penalty : 0;
+
+  if (known)
+    return (known->attr_hash != event->fingerprint) ? cf->change_penalty : 0;
+
+  return (history && history->withdrawn) ? cf->readvertise_penalty : 0;
+}
+
+static int
+damping_update(struct damping *d, const struct damping_event *event)
+{
+  struct rte_src *src = event->source;
+  const net_addr *network = event->network;
+  btime now = damping_now();
+  struct dhistory *history = dhist_catch_up(d, now, dhist_find(d, src, network));
+  struct dannounced *known = dannounced_get(d, src, network);
+  int suppressed = history && history->suppressed;
+  if (event->withdrawn && !known)
+    return suppressed;
+
+  u32 penalty = damping_penalty(d->cf, event, known, history);
+  double sum = penalty;
+  if (history && (penalty || event->withdrawn))
+    sum += damping_decay(d->cf, history->penalty, now - history->updated);
+
+  /* Test the uncapped value, since suppress may equal the penalty ceiling.
+   * An unreachable Babel replacement remains eligible if the lost route was. */
+  struct damping_charge charge = {
+    .now = now, .sum = sum, .flap = !!penalty,
+    .suppress = suppressed || (penalty && sum > d->cf->suppress)
+  };
+  int marked = event->withdrawn ? suppressed : charge.suppress;
+  if (damping_refuses_update(d->c, event->route, marked))
+    return 0;
+
+  if (event->withdrawn)
+    dannounced_remove(d, known);
+  else if (known)
+    known->attr_hash = event->fingerprint;
   else
-    {
-      struct dannounced *a = dannounced_get(d, src, net);
-      if (a)
-	{
-	  dannounced_remove(d, a);
-	  keep = d->cf->readvertise_penalty != 0;
-	  penalty = d->cf->withdraw_penalty;
-	}
-    }
+    dannounced_set(d, src, network, event->fingerprint);
 
-  if (h)
-    h->withdrawn = withdrawn;
+  if (history)
+    history->withdrawn = event->withdrawn;
 
-  if (!penalty && !keep)
-    goto done;
+  if (penalty || (event->withdrawn && d->cf->readvertise_penalty))
+  {
+    if (!history)
+      history = dhist_insert(d, src, network, event->withdrawn);
+    if (history)
+      dhist_charge(d, history, &charge);
+  }
 
-  if (!h)
-    {
-      h = dhist_insert(d, src, net, withdrawn);
-      if (!h)
-	goto done;
-      res.was_suppressed = 0;
-      h->withdrawn = withdrawn;
-    }
-
-  dhist_charge(d, h, now, penalty);
-
-done:
   damping_arm(d);
-  res.suppressed = h && h->suppressed;
-  return res;
+  return history && marked;
 }
 
 /* Account an announcement of a route by the protocol, before and after the filter */
@@ -522,7 +556,6 @@ damping_import(struct channel *c, rte *r, u64 fingerprint)
   if (!d)
     return;
 
-  btime now = damping_now();
   const net_addr *net = r->net->n.addr;
 
   /* `damping = false` in the import filter */
@@ -541,12 +574,11 @@ damping_import(struct channel *c, rte *r, u64 fingerprint)
       return;
     }
 
-  int withdrawn = damping_counts_as_withdraw(c, r);
-  struct dupd_result res = damping_update(d, now, r->src, net, withdrawn, fingerprint);
-
-  /* An unreachable route has to be used if the lost one was */
-  int may_suppress = !withdrawn || res.was_suppressed;
-  if (res.suppressed && may_suppress && !rte_is_filtered(r))
+  struct damping_event event = {
+    .network = net, .source = r->src, .route = r,
+    .fingerprint = fingerprint, .withdrawn = damping_counts_as_withdraw(c, r)
+  };
+  if (damping_update(d, &event) && !rte_is_filtered(r))
     r->flags |= REF_DAMPED;
 }
 
@@ -564,7 +596,8 @@ damping_withdraw(struct channel *c, const net_addr *n, struct rte_src *src)
   if (!d)
     return;
 
-  damping_update(d, damping_now(), src, n, 1, 0);
+  struct damping_event event = { .network = n, .source = src, .withdrawn = 1 };
+  damping_update(d, &event);
 }
 
 /* A route announced by the neighbor was refused by a limit; it is not remembered */
