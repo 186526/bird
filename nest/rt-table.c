@@ -777,12 +777,19 @@ rte_trace_out(uint flag, struct channel *c, rte *e, char *msg)
     rte_trace(c, e, '<', msg);
 }
 
+struct export_eval {
+  linpool *pool;
+  int silent;
+  uint verdict;
+};
+
 static rte *
-export_filter_(struct channel *c, rte *rt0, rte **rt_free, linpool *pool, int silent)
+export_filter_(struct channel *c, rte *rt0, rte **rt_free, struct export_eval eval)
 {
   struct proto *p = c->proto;
   const struct filter *filter = c->out_filter;
   struct proto_stats *stats = &c->stats;
+  int silent = eval.silent;
   /* A rejected route is discarded by a silent caller, so its attributes are unobservable */
   int flags = silent ? (FF_SILENT | FF_DISCARD_REJECT) : 0;
   rte *rt;
@@ -810,7 +817,7 @@ export_filter_(struct channel *c, rte *rt0, rte **rt_free, linpool *pool, int si
     }
 
   v = filter && ((filter == FILTER_REJECT) ||
-		 (f_run(filter, &rt, pool, flags) > F_ACCEPT));
+		 ((eval.verdict ?: f_run(filter, &rt, eval.pool, flags)) > F_ACCEPT));
   if (v)
     {
       if (silent)
@@ -836,7 +843,7 @@ export_filter_(struct channel *c, rte *rt0, rte **rt_free, linpool *pool, int si
 static inline rte *
 export_filter(struct channel *c, rte *rt0, rte **rt_free, int silent)
 {
-  return export_filter_(c, rt0, rt_free, rte_update_pool, silent);
+  return export_filter_(c, rt0, rt_free, (struct export_eval) { rte_update_pool, silent });
 }
 
 static void
@@ -897,10 +904,16 @@ do_rt_notify(struct channel *c, net *net, rte *new, rte *old, int refeed)
   p->rt_notify(p, c, net, new, old);
 }
 
+struct basic_update {
+  rte *new, *old;
+  int refeed;
+  uint verdict;
+};
+
 static void
-rt_notify_basic(struct channel *c, net *net, rte *new, rte *old, int refeed)
+rt_notify_basic(struct channel *c, net *net, struct basic_update update)
 {
-  // struct proto *p = c->proto;
+  rte *new = update.new, *old = update.old;
   rte *new_free = NULL;
 
   if (new)
@@ -909,7 +922,7 @@ rt_notify_basic(struct channel *c, net *net, rte *new, rte *old, int refeed)
     c->stats.exp_withdraws_received++;
 
   if (new)
-    new = export_filter(c, new, &new_free, 0);
+    new = export_filter_(c, new, &new_free, (struct export_eval) { rte_update_pool, 0, update.verdict });
 
   if (old && !bmap_test(&c->export_map, old->id))
     old = NULL;
@@ -917,7 +930,7 @@ rt_notify_basic(struct channel *c, net *net, rte *new, rte *old, int refeed)
   if (!new && !old)
     return;
 
-  do_rt_notify(c, net, new, old, refeed);
+  do_rt_notify(c, net, new, old, update.refeed);
 
   /* Discard temporary rte */
   if (new_free)
@@ -1020,7 +1033,7 @@ rt_export_merged(struct channel *c, net *net, rte **rt_free, linpool *pool, int 
   if (!rte_is_valid(best0))
     return NULL;
 
-  best = export_filter_(c, best0, rt_free, pool, silent);
+  best = export_filter_(c, best0, rt_free, (struct export_eval) { pool, silent });
 
   if (!best || !rte_is_reachable(best))
     return best;
@@ -1030,7 +1043,7 @@ rt_export_merged(struct channel *c, net *net, rte **rt_free, linpool *pool, int 
     if (!rte_mergable(best0, rt0))
       continue;
 
-    rt = export_filter_(c, rt0, &tmp, pool, 1);
+    rt = export_filter_(c, rt0, &tmp, (struct export_eval) { pool, 1 });
 
     if (!rt)
       continue;
@@ -1190,12 +1203,12 @@ rte_announce(rtable *tab, uint type, net *net, rte *new, rte *old,
     {
     case RA_OPTIMAL:
       if (new_best != old_best)
-	rt_notify_basic(c, net, new_best, old_best, 0);
+	rt_notify_basic(c, net, (struct basic_update) { new_best, old_best });
       break;
 
     case RA_ANY:
       if (new != old)
-	rt_notify_basic(c, net, new, old, 0);
+	rt_notify_basic(c, net, (struct basic_update) { new, old });
       break;
 
     case RA_ACCEPTED:
@@ -3142,7 +3155,7 @@ rt_commit(struct config *new, struct config *old)
 }
 
 static inline void
-do_feed_channel(struct channel *c, net *n, rte *e)
+do_feed_channel(struct channel *c, net *n, rte *e, uint verdict)
 {
   rte_update_lock();
   if (c->ra_mode == RA_ACCEPTED)
@@ -3150,8 +3163,35 @@ do_feed_channel(struct channel *c, net *n, rte *e)
   else if (c->ra_mode == RA_MERGED)
     rt_notify_merged(c, n, NULL, NULL, e, e, c->refeeding);
   else /* RA_BASIC */
-    rt_notify_basic(c, n, e, e, c->refeeding);
+    rt_notify_basic(c, n, (struct basic_update) { e, e, c->refeeding, verdict });
   rte_update_unlock();
+}
+
+/* Only BGP's plain IP queues leave the input FIB untouched during the
+ * ordered commit below. Pipe, for example, can feed another table inline. */
+struct reload_batch {
+  rte *routes[8];
+  uint count;
+};
+
+static int
+rt_can_batch(struct channel *channel, const struct filter *filter)
+{
+  return channel->proto->proto->class == PROTOCOL_BGP &&
+    net_val_match(channel->net_type, NB_IP) && !channel->damping && fc_can_batch(filter);
+}
+
+static void
+rt_flush_feed(struct channel *channel, struct reload_batch *batch)
+{
+  uint results[ARRAY_SIZE(batch->routes)];
+  uint done = batch->count > 1 ? fc_batch(channel->out_filter, batch->routes, batch->count, results) : 0;
+  for (uint pos = 0; pos < batch->count && channel->export_state == ES_FEEDING; pos++)
+  {
+    rte *route = batch->routes[pos];
+    do_feed_channel(channel, route->net, route, pos < done ? results[pos] : 0);
+  }
+  batch->count = 0;
 }
 
 /**
@@ -3168,6 +3208,8 @@ rt_feed_channel(struct channel *c)
 {
   struct fib_iterator *fit = &c->feed_fit;
   int max_feed = 256;
+  struct reload_batch batch = {};
+  int batching = c->ra_mode == RA_OPTIMAL && !c->out_limit.action && rt_can_batch(c, c->out_filter);
 
   ASSERT(c->export_state == ES_FEEDING);
 
@@ -3182,6 +3224,8 @@ rt_feed_channel(struct channel *c)
       rte *e = n->routes;
       if (max_feed <= 0)
 	{
+	  if (batch.count)
+	    rt_flush_feed(c, &batch);
 	  FIB_ITERATE_PUT(fit);
 	  return 0;
 	}
@@ -3195,7 +3239,14 @@ rt_feed_channel(struct channel *c)
 	    if (c->export_state != ES_FEEDING)
 	      goto done;
 
-	    do_feed_channel(c, n, e);
+	    if (batching)
+	    {
+	      batch.routes[batch.count++] = e;
+	      if (batch.count == ARRAY_SIZE(batch.routes))
+		rt_flush_feed(c, &batch);
+	    }
+	    else
+	      do_feed_channel(c, n, e, 0);
 	    max_feed--;
 	  }
 
@@ -3209,12 +3260,14 @@ rt_feed_channel(struct channel *c)
 	    if (!rte_is_valid(e))
 	      continue;
 
-	    do_feed_channel(c, n, e);
+	    do_feed_channel(c, n, e, 0);
 	    max_feed--;
 	  }
     }
   FIB_ITERATE_END;
 
+  if (batch.count)
+    rt_flush_feed(c, &batch);
 done:
   c->feed_active = 0;
   return 1;
@@ -3363,12 +3416,28 @@ drop_withdraw:
   return 0;
 }
 
+static void
+rt_flush_reload(struct channel *channel, struct reload_batch *batch)
+{
+  uint results[ARRAY_SIZE(batch->routes)];
+  uint done = batch->count > 1 ? fc_batch(channel->in_filter, batch->routes, batch->count, results) : 0;
+  for (uint pos = 0; pos < batch->count; pos++)
+  {
+    rte *copy = rte_do_cow(batch->routes[pos]);
+    copy->import_verdict = pos < done ? results[pos] : 0;
+    rte_update2(channel, copy->net->n.addr, copy, copy->src);
+  }
+  batch->count = 0;
+}
+
 int
 rt_reload_channel(struct channel *c)
 {
   struct rtable *tab = c->in_table;
   struct fib_iterator *fit = &c->reload_fit;
   int max_feed = 64;
+  struct reload_batch batch = {};
+  int batching = !c->rx_limit.action && !c->in_limit.action && rt_can_batch(c, c->in_filter);
 
   ASSERT(c->channel_state == CS_UP);
 
@@ -3384,11 +3453,24 @@ rt_reload_channel(struct channel *c)
       if (max_feed-- <= 0)
       {
 	c->reload_next_rte = e;
+	if (batch.count)
+	  rt_flush_reload(c, &batch);
 	debug("%s channel reload burst split (max_feed=%d)", c->proto->name, max_feed);
 	return 0;
       }
 
-      rte_update2(c, e->net->n.addr, rte_do_cow(e), e->src);
+      if (batching && e == e->net->routes && !e->next)
+      {
+	batch.routes[batch.count++] = e;
+	if (batch.count == ARRAY_SIZE(batch.routes))
+	  rt_flush_reload(c, &batch);
+      }
+      else
+      {
+	if (batch.count)
+	  rt_flush_reload(c, &batch);
+	rte_update2(c, e->net->n.addr, rte_do_cow(e), e->src);
+      }
     }
 
     c->reload_next_rte = NULL;
@@ -3405,6 +3487,8 @@ rt_reload_channel(struct channel *c)
   }
   while (c->reload_next_rte);
 
+  if (batch.count)
+    rt_flush_reload(c, &batch);
   c->reload_active = 0;
   return 1;
 }
