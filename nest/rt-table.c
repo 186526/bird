@@ -2474,6 +2474,15 @@ again:
       {
 	if (e->sender->flush_active || (e->flags & REF_DISCARD))
 	  {
+#if defined(CONFIG_BGP_REORDERING) && defined(CONFIG_BGP)
+	    /* A flushing peer may own several ADD-PATH routes. Keep its
+	     * winning route until the last withdrawal in this network. */
+	    if (e->sender->flush_active && (e->sender->proto->proto == &proto_bgp) &&
+	        (tab->config->sorted || (e == n->routes)))
+	      for (rte *candidate = e->next; candidate; candidate = candidate->next)
+		if (candidate->sender == e->sender)
+		  e = candidate;
+#endif
 	    rte_discard(e);
 	    limit--;
 
