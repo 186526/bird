@@ -17,6 +17,7 @@ script which takes them.
 import argparse
 import fcntl
 import json
+import math
 import os
 import signal
 import subprocess
@@ -77,6 +78,7 @@ class Round:
         args = matrix.arguments_for(self.run.loads[self.file], self.load, "new", self.run.args.options, None)
         return ["unshare", "-Urnmpf", "--mount-proc", "--kill-child", PYTHON, str(HERE / "measure.py"), "--worker", "--name", self.load or self.file, "--impl", self.impl,
                 "--bins", json.dumps(bins), "--samples", str(self.samples), "--suite", str(self.run.args.suite),
+                *(["--cli-timeout", str(self.run.args.cli_timeout)] if self.run.args.cli_timeout else []),
                 self.file, "--", *args]
 
     def execute(self):
@@ -192,6 +194,7 @@ class Runner:
             "select": self.args.select,
             "repeat": self.args.repeat,
             "timeout": self.args.timeout,
+            "cli_timeout_seconds": self.args.cli_timeout,
             "options": self.args.options,
             "programs": {name: {"path": str(path), "version": version(path), "size": path.stat().st_size}
                          for name, path in self.bins.items()},
@@ -209,12 +212,15 @@ def arguments():
     p.add_argument("--repeat", type=int, default=3, help="passes of all programs (default 3)")
     p.add_argument("--select", nargs="*", default=[], metavar="LOAD[:RUN]", help="load scripts, or one load of one")
     p.add_argument("--timeout", type=float, default=120, help="minutes of one round (default 120)")
+    p.add_argument("--cli-timeout", type=float, help="override the suite's control reply timeout in seconds")
     p.add_argument("rest", nargs=argparse.REMAINDER, metavar="OPTIONS", help="options of the load files")
     args = p.parse_args()
     if args.repeat < 1:
         p.error("--repeat must be at least 1")
     if args.timeout <= 0:
         p.error("--timeout must be positive")
+    if args.cli_timeout is not None and not (0 < args.cli_timeout < math.inf):
+        p.error("--cli-timeout must be positive and finite")
     args.suite = str(Path(args.suite).resolve())
     if not os.path.isdir(args.suite):
         p.error(f"no loads in {args.suite}")
@@ -233,10 +239,30 @@ def setup(suite):
     return mappers
 
 
+def control_session(timeout):
+    """Keep netlab's parser and one connection per command group."""
+    import socket
+
+    def session(node, commands):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(timeout)
+            client.connect(node.path("ctl"))
+            with client.makefile("rw", newline="\n") as stream:
+                node._reply(stream)
+                replies = []
+                for query in commands:
+                    stream.write(query + "\n")
+                    stream.flush()
+                    replies.append(node._reply(stream))
+                return replies
+    return session
+
+
 def worker():
     """Import a load file, replace its meters and entry, then call its main."""
     p = argparse.ArgumentParser()
     p.add_argument("--worker", action="store_true")
+    p.add_argument("--cli-timeout", type=float)
     p.add_argument("--name", required=True)
     p.add_argument("--impl", required=True)
     p.add_argument("--bins", required=True)
@@ -252,6 +278,9 @@ def worker():
     mappers = setup(suite)
     bins = json.loads(args.bins)
     bgp, phases = mappers.instrument(args)
+    if args.cli_timeout:
+        import netlab
+        netlab.Node.session = control_session(args.cli_timeout)
     options = args.options[1:] if args.options[:1] == ["--"] else args.options
     dut = bins[args.impl]
     # Always keep the original daemon on the other side of a session.
