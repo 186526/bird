@@ -2952,7 +2952,7 @@ rt_next_hop_update_net(rtable *tab, net *n)
     }
 
   /* Announce the new best route */
-  if (new != old_best)
+  if (new && (new != old_best))
     rte_trace_in(D_ROUTES, new->sender, new, "updated [best]");
 
   /* Propagate changes */
