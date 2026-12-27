@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -13,6 +14,7 @@ import time
 
 from matrix import SUITE
 from mappers import cpu_time, memory
+from measure import version
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from compiler import check, start, stop, wait_ready
@@ -47,10 +49,26 @@ def open_daemon(stack, spec, text, args):
         if f"{args.routes} of {args.routes} routes" in command("show route count"):
             break
         time.sleep(.02)
-    state = command("show memory")
-    if mode == "sync":
-        check("Filter compiler: llvm-aot" in state and "failed 0" in state, state)
+    else:
+        raise RuntimeError(f"{name}: expected {args.routes} routes before warmup")
     return name, proc, command
+
+
+def verify_compiler(state, expected_filters, evaluations):
+    loaded = re.search(r"Filter compiler: llvm-aot, loaded (\d+), .*failed (\d+),", state)
+    check(loaded and int(loaded[1]) >= expected_filters and not int(loaded[2]), state)
+    usage = re.search(r"Filter calls: (\d+), batches (\d+), fallbacks (\d+)", state)
+    check(usage, state)
+    calls, batches, fallbacks = map(int, usage.groups())
+    # A batch can account for up to BIRD_FC_WIDTH individual routes.
+    check(calls + batches <= evaluations <= calls + 16 * batches and not fallbacks,
+          (evaluations, usage[0]))
+
+
+def metadata(spec, proc):
+    _, mode, root = spec.split(":", 2)
+    binary = Path(root).resolve() / "bird"
+    return dict(version=version(binary), mode=mode, cpus=sorted(os.sched_getaffinity(proc.pid)))
 
 
 def sample(daemon, query, args):
@@ -63,10 +81,27 @@ def sample(daemon, query, args):
     return dict(build=name, wall=wall, cpu=cpu_time(proc) - before, **memory(proc.pid))
 
 
-def rotate(daemons, predicates, args):
+def warmup(command, pos, count, mode):
+    if mode != "sync":
+        return run_query(command, pos, count)
+
+    def dispatches():
+        state = command("show memory")
+        match = re.search(r"Filter calls: (\d+), batches (\d+)", state)
+        check(match, state)
+        return sum(map(int, match.groups()))
+
+    before = dispatches()
+    result = run_query(command, pos, count)
+    check(dispatches() > before, f"predicate{pos}: no compiled calls during warmup")
+    return result
+
+
+def rotate(daemons, predicates, args, variants):
     rows = []
     for pos, label in enumerate(predicates):
-        counts = {run_query(command, pos, args.routes) for _, _, command in daemons}
+        counts = {warmup(command, pos, args.routes, variants[name]["mode"])
+                  for name, _, command in daemons}
         check(len(counts) == 1, (label, counts))
         matched = counts.pop()
         for turn in range(args.repeat):
@@ -78,6 +113,17 @@ def rotate(daemons, predicates, args):
     return rows
 
 
+def summarize(rows, predicates, repeat):
+    metrics = ("cpu", "wall")
+    medians = {test: {metric: statistics.median(row[metric] for row in rows
+                                                if row["predicate"] == test)
+                      for metric in metrics} for test in predicates}
+    turns = [{metric: sum(row[metric] for row in rows if row["turn"] == turn)
+              for metric in metrics} for turn in range(repeat)]
+    total = {metric: statistics.median(row[metric] for row in turns) for metric in metrics}
+    return medians, turns, total
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", default=SUITE)
@@ -87,20 +133,29 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
+    if len({spec.split(":", 1)[0] for spec in args.variant}) != len(args.variant):
+        parser.error("each variant must have a distinct name")
+    if min(args.routes, args.rounds, args.repeat) < 1:
+        parser.error("--routes, --rounds and --repeat must be positive")
     sys.path.insert(0, args.suite)
     import filters
     text = build_config(filters, args.routes)
     with ExitStack() as stack:
         daemons = [open_daemon(stack, spec, text, args) for spec in args.variant]
-        rows = rotate(daemons, filters.TESTS, args)
+        variants = {name: metadata(spec, proc)
+                    for spec, (name, proc, _) in zip(args.variant, daemons)}
+        rows = rotate(daemons, filters.TESTS, args, variants)
         counters = {name: command("show memory") for name, _, command in daemons}
-    medians = {}
-    for name in counters:
+    medians, turns, totals = {}, {}, {}
+    # Each predicate has one untimed warmup query and one query per round.
+    evaluations = len(filters.TESTS) * args.routes * (1 + args.repeat * args.rounds)
+    for name, state in counters.items():
+        if variants[name]["mode"] == "sync":
+            verify_compiler(state, len(filters.TESTS), evaluations)
         times = [row for row in rows if row["build"] == name]
-        medians[name] = {test: {metric: statistics.median(row[metric] for row in times
-                                                         if row["predicate"] == test)
-                                for metric in ("cpu", "wall")} for test in filters.TESTS}
+        medians[name], turns[name], totals[name] = summarize(times, filters.TESTS, args.repeat)
     args.out.write_text(json.dumps(dict(samples=rows, medians=medians, counters=counters,
+                                        variants=variants, turns=turns, totals=totals,
                                         args=vars(args)), default=str, indent=2))
 
 

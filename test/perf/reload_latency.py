@@ -12,6 +12,7 @@ import time
 
 from matrix import SUITE
 from mappers import cpu_time
+from measure import version
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from compiler import check, start, stop, wait_ready
@@ -45,6 +46,17 @@ def reload_config(proc, command, file, text):
     return result
 
 
+def wait_compiled(command):
+    until = time.monotonic() + 30
+    while True:
+        state = command("show memory")
+        check("failed 0," in state, state)
+        if "loaded 10," in state:
+            return
+        check(time.monotonic() < until, "compiler did not finish in 30s")
+        time.sleep(.01)
+
+
 def measure(tmp, args, original, changed):
     file = tmp / "bird.conf"
     modes = {"off": "filter compiler mode off;\n" + original,
@@ -56,10 +68,7 @@ def measure(tmp, args, original, changed):
         check("Daemon is up" in command("show status"), "initial configuration incomplete")
         cold = reload_config(proc, command, file, modes["hit"])
         check(cold["misses"] == 10 and not cold["failed"], cold)
-        until = time.monotonic() + 30
-        while "loaded 10," not in command("show memory"):
-            check(time.monotonic() < until, "compiler did not finish in 30s")
-            time.sleep(.01)
+        wait_compiled(command)
         samples = []
         for index in range(args.repeat):
             order = ("off", "hit") if index % 2 == 0 else ("hit", "off")
@@ -67,8 +76,11 @@ def measure(tmp, args, original, changed):
             check(pair["hit"]["hits"] == 10 and not pair["off"]["loaded"], pair)
             pair["delta_ms"] = pair["hit"]["ms"] - pair["off"]["ms"]
             samples.append(pair)
-        change = reload_config(proc, command, file, changed)
-        return dict(cold=cold, changed=change, pairs=samples)
+        change = reload_config(proc, command, file, "filter compiler mode async;\n" + changed)
+        check(change["hits"] == 9 and change["misses"] == 1 and not change["failed"], change)
+        wait_compiled(command)
+        return dict(cold=cold, changed=change, pairs=samples,
+                    cpus=sorted(os.sched_getaffinity(proc.pid)))
     finally:
         stop(proc)
 
@@ -81,11 +93,13 @@ def main():
     parser.add_argument("--repeat", type=int, default=100)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
     with TemporaryDirectory() as directory:
         report = measure(Path(directory), args, *generate(args))
     deltas = sorted(pair["delta_ms"] for pair in report["pairs"])
     report["p95_delta_ms"] = deltas[math.ceil(.95 * len(deltas)) - 1]
-    report.update(prefixes=args.prefixes, cpus=sorted(os.sched_getaffinity(0)))
+    report.update(prefixes=args.prefixes, version=version(args.build.resolve() / "bird"))
     args.out.write_text(json.dumps(report, indent=2))
     print(f"P95 paired change {report['p95_delta_ms']:.2f} ms")
     return int(report["p95_delta_ms"] >= 50)
