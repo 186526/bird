@@ -389,6 +389,11 @@ struct rt_show_data {
   struct config *running_on_config;
   struct krt_proto *kernel;
   int export_mode, addr_mode, primary_only, filtered, stats;
+  struct config *query_config;
+  net_addr *resume_net;
+  uint resume_id, examined, remaining;
+  int resume_first, resume_show, resume_label, resume_pass;
+  btime deadline;
 
   int table_open;			/* Iteration (fit) is open */
   int trie_walk;			/* Current table is iterated using trie */

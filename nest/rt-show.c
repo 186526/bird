@@ -15,6 +15,7 @@
 #include "nest/cli.h"
 #include "nest/iface.h"
 #include "filter/filter.h"
+#include "filter/compiler.h"
 #include "filter/data.h"
 #include "sysdep/unix/krt.h"
 
@@ -99,8 +100,19 @@ rt_show_rte(struct cli *c, byte *ia, rte *e, struct rt_show_data *d, int primary
     rta_show(c, a);
 }
 
+static inline int
+rt_show_yield(struct rt_show_data *d)
+{
+#ifdef CONFIG_CLI_SCHEDULING
+  return d->deadline && (!d->remaining || d->examined >= 4096 ||
+    (!(d->examined & 31) && current_time_now() >= d->deadline));
+#else
+  return 0;
+#endif
+}
+
 static void
-rt_show_net(struct cli *c, net *n, struct rt_show_data *d)
+rt_show_net(struct cli *c, net *n, struct rt_show_data *d, uint verdict)
 {
   rte *e, *ee;
   byte ia[NET_MAX_TEXT_LENGTH+16+1];
@@ -115,8 +127,31 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d)
   int last_label = 0;
   int pass = 0;
 
-  for (e = n->routes; e; e = e->next)
+  e = n->routes;
+  if (d->resume_net)
+  {
+    while (e && e->id != d->resume_id) e = e->next;
+    first = d->resume_first;
+    first_show = d->resume_show;
+    last_label = d->resume_label;
+    pass = d->resume_pass;
+    d->resume_net = NULL;
+  }
+
+  for (; e; e = e->next)
     {
+      if (e != n->routes && rt_show_yield(d))
+      {
+	d->resume_net = lp_alloc(c->parser_pool, n->n.addr->length);
+	net_copy(d->resume_net, n->n.addr);
+	d->resume_id = e->id;
+	d->resume_first = first;
+	d->resume_show = first_show;
+	d->resume_label = last_label;
+	d->resume_pass = pass;
+	return;
+      }
+      d->examined++;
       if (rte_is_filtered(e) != d->filtered)
 	continue;
 
@@ -183,7 +218,7 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d)
       if (d->show_protocol && (d->show_protocol != e->src->proto))
 	goto skip;
 
-      if (f_run(d->filter, &e, c->show_pool, 0) > F_ACCEPT)
+      if ((verdict == BIRD_FC_CONTINUE ? (uint) f_run(d->filter, &e, c->show_pool, 0) : verdict) > F_ACCEPT)
 	goto skip;
 
       if (d->stats < 2)
@@ -206,6 +241,7 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d)
       }
 
       d->show_counter++;
+      if (d->remaining) d->remaining--;
 
     skip:
       if (e != ee)
@@ -225,6 +261,7 @@ rt_show_cleanup(struct cli *c)
 {
   struct rt_show_data *d = c->rover;
   struct rt_show_data_rtable *tab;
+  if (d->query_config) fc_destroy(d->query_config);
 
   /* Unlink the iterator */
   if (d->table_open && !d->trie_walk)
@@ -239,11 +276,25 @@ rt_show_cleanup(struct cli *c)
 }
 
 static void
+rt_show_batch(struct cli *c, struct rt_show_data *d, rte **routes, uint count)
+{
+  uint results[BIRD_FC_WIDTH];
+  uint done = fc_batch(d->filter, routes, count, results);
+  for (uint pos = 0; pos < count; pos++)
+    rt_show_net(c, routes[pos]->net, d, pos < done ? results[pos] : BIRD_FC_CONTINUE);
+}
+
+static void
 rt_show_cont(struct cli *c)
 {
   struct rt_show_data *d = c->rover;
   struct rtable *tab = d->tab->table;
-#ifdef DEBUGGING
+#ifdef CONFIG_CLI_SCHEDULING
+  unsigned max = 4096;
+  d->remaining = 256;
+  d->examined = 0;
+  d->deadline = current_time_now() + 5 MS_;
+#elif defined(DEBUGGING)
   unsigned max = 4;
 #else
   unsigned max = 64;
@@ -287,21 +338,31 @@ rt_show_cont(struct cli *c)
       rt_show_table(c, d);
   }
 
+  if (d->resume_net)
+  {
+    net *resume = net_find(tab, d->resume_net);
+    if (resume)
+      rt_show_net(c, resume, d, BIRD_FC_CONTINUE);
+    else
+      d->resume_net = NULL;
+    if (d->resume_net || rt_show_yield(d)) return;
+  }
+
   if (d->trie_walk)
   {
     /* Trie-based walk */
     net_addr addr;
-    while (trie_walk_next(d->walk_state, &addr))
+    while (!rt_show_yield(d) && max && trie_walk_next(d->walk_state, &addr))
     {
+      max--;
       net *n = net_find(tab, &addr);
       if (!n)
-	continue;
+      { d->examined++; continue; }
 
-      rt_show_net(c, n, d);
-
-      if (!--max)
-	return;
+      rt_show_net(c, n, d, BIRD_FC_CONTINUE);
+      if (d->resume_net) return;
     }
+    if (!max || rt_show_yield(d)) return;
 
     rt_unlock_trie(tab, d->walk_lock);
     d->walk_lock = NULL;
@@ -309,21 +370,39 @@ rt_show_cont(struct cli *c)
   else
   {
     /* fib-based walk */
+    rte *batch[8];
+    uint used = 0;
     FIB_ITERATE_START(fib, it, net, n)
     {
-      if ((d->addr_mode == RSD_ADDR_IN) && (!net_in_netX(n->n.addr, d->addr)))
-	goto next;
-
-      if (!max--)
+      if (!max-- || rt_show_yield(d))
       {
+	if (used) rt_show_batch(c, d, batch, used);
 	FIB_ITERATE_PUT(it);
 	return;
       }
-      rt_show_net(c, n, d);
-
-    next:;
+      if (!n->routes || ((d->addr_mode == RSD_ADDR_IN) && !net_in_netX(n->n.addr, d->addr)))
+	d->examined++;
+      else if (!d->export_mode && !n->routes->next && d->filter &&
+	       d->filter != FILTER_REJECT && d->filter->program && rte_is_valid(n->routes))
+      {
+	batch[used++] = n->routes;
+	if (used == ARRAY_SIZE(batch) || used >= d->remaining || d->examined + used >= 4096)
+	{
+	  rt_show_batch(c, d, batch, used);
+	  used = 0;
+	}
+      }
+      else
+      {
+	if (used) rt_show_batch(c, d, batch, used);
+	used = 0;
+	if (rt_show_yield(d)) { FIB_ITERATE_PUT(it); return; }
+	rt_show_net(c, n, d, BIRD_FC_CONTINUE);
+	if (d->resume_net) { FIB_ITERATE_PUT_NEXT(it, fib); return; }
+      }
     }
     FIB_ITERATE_END;
+    if (used) rt_show_batch(c, d, batch, used);
   }
 
   if (d->stats)
@@ -471,6 +550,16 @@ rt_show(struct rt_show_data *d)
 
     /* There is at least one table */
     d->tab = HEAD(d->tables);
+    if (new_config->filter_roots && d->filter == new_config->filter_roots)
+    {
+      d->query_config = cfg_allocz(sizeof(struct config));
+      d->query_config->mem = this_cli->parser_pool;
+      d->query_config->filter_roots = new_config->filter_roots;
+      d->query_config->compiler_name = config->compiler_name;
+      d->query_config->compiler_options = config->compiler_options;
+      d->query_config->compiler_mode = config->compiler_mode;
+      fc_commit(d->query_config);
+    }
     this_cli->cont = rt_show_cont;
     this_cli->cleanup = rt_show_cleanup;
     this_cli->rover = d;
@@ -488,7 +577,7 @@ rt_show(struct rt_show_data *d)
 	n = net_find(tab->table, d->addr);
 
       if (n)
-	rt_show_net(this_cli, n, d);
+	rt_show_net(this_cli, n, d, BIRD_FC_CONTINUE);
     }
 
     if (d->rt_counter)
