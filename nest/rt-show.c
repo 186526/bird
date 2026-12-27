@@ -15,6 +15,7 @@
 #include "nest/cli.h"
 #include "nest/iface.h"
 #include "nest/damping.h"
+#include "lib/string.h"
 #include "filter/filter.h"
 #include "filter/compiler.h"
 #include "filter/data.h"
@@ -611,8 +612,11 @@ rt_show(struct rt_show_data *d)
     d->query_config = cfg_allocz(sizeof(struct config));
     d->query_config->mem = this_cli->parser_pool;
     d->query_config->filter_roots = new_config->filter_roots;
-    d->query_config->compiler_name = config->compiler_name;
-    d->query_config->compiler_options = config->compiler_options;
+    /* A queued compilation can be retried after a configuration switch. */
+    if (config->compiler_name)
+      d->query_config->compiler_name = lp_strdup(d->query_config->mem, config->compiler_name);
+    if (config->compiler_options)
+      d->query_config->compiler_options = lp_strdup(d->query_config->mem, config->compiler_options);
     d->query_config->compiler_mode = config->compiler_mode;
     fc_commit(d->query_config);
   }
