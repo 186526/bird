@@ -1698,6 +1698,7 @@ bgp_get_bucket(struct bgp_channel *c, ea_list *new)
 
   /* Copy list of extended attributes */
   memcpy(b->eattrs, new, ea_size);
+  b->eattrs->flags &= ~(EALF_INDEXED | EALF_CACHED);
   dest = ((byte *) b->eattrs) + ea_size_aligned;
 
   /* Copy values of non-inline attributes */

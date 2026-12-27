@@ -3090,7 +3090,10 @@ bgp_bmp_encode_rte(struct bgp_channel *c, byte *buf, byte *end, const net_addr *
   init_list(&b->prefixes);
 
   if (attrs)
+  {
     memcpy(b->eattrs, attrs, ea_size);
+    b->eattrs->flags &= ~(EALF_INDEXED | EALF_CACHED);
+  }
   else
     b->eattrs[0] = (ea_list) { };
 

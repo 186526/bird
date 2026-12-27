@@ -426,6 +426,51 @@ nexthop_free(struct nexthop *o)
  *	Extended Attributes
  */
 
+#ifdef CONFIG_FAST_HELPERS
+struct ea_index {
+  u64 present;
+  byte offset[7];
+};
+
+static inline uint
+ea_slot(uint id)
+{
+  if (EA_PROTO(id) != PROTOCOL_BGP) return 7;
+  switch (EA_ID(id))
+  {
+  case 2: return 0;
+  case 3: return 1;
+  case 4: return 2;
+  case 5: return 3;
+  case 8: return 4;
+  case 16: return 5;
+  case 32: return 6;
+  default: return 7;
+  }
+}
+
+static inline u64
+ea_presence(uint id)
+{
+  return 1ULL << ((id + EA_PROTO(id) * 13) & 63);
+}
+
+static void
+ea_index_init(ea_list *list)
+{
+  struct ea_index *index = (struct ea_index *) list - 1;
+  *index = (struct ea_index) {};
+  for (uint pos = list->count; pos; pos--)
+  {
+    uint id = list->attrs[pos - 1].id;
+    index->present |= ea_presence(id);
+    uint slot = ea_slot(id);
+    if (slot < 7) index->offset[slot] = pos;
+  }
+  list->flags |= EALF_INDEXED;
+}
+#endif
+
 static inline eattr *
 ea__find(ea_list *e, unsigned id)
 {
@@ -434,6 +479,16 @@ ea__find(ea_list *e, unsigned id)
 
   while (e)
     {
+#ifdef CONFIG_FAST_HELPERS
+      if (e->flags & EALF_INDEXED)
+      {
+	const struct ea_index *index = (const struct ea_index *) e - 1;
+	if (!(index->present & ea_presence(id))) return NULL;
+	uint slot = ea_slot(id);
+	if (slot < 7)
+	  return index->offset[slot] ? e->attrs + (index->offset[slot] - 1) : NULL;
+      }
+#endif
       if (e->flags & EALF_BISECT)
 	{
 	  l = 0;
@@ -791,8 +846,17 @@ ea_list_copy(ea_list *o)
 	elen += BIRD_ALIGN(sizeof(struct adata) + a->u.ptr->length, EA_DATA_ALIGN);
     }
 
-  n = mb_alloc(rta_pool, elen);
+  uint extra = 0;
+#ifdef CONFIG_FAST_HELPERS
+  if (o->count >= 4 && o->count <= 255)
+    extra = sizeof(struct ea_index);
+#endif
+  n = (void *) ((byte *) mb_alloc(rta_pool, elen + extra) + extra);
   memcpy(n, o, adpos);
+  n->flags &= ~EALF_INDEXED;
+#ifdef CONFIG_FAST_HELPERS
+  if (extra) ea_index_init(n);
+#endif
   n->flags |= EALF_CACHED;
   for(i=0; i<o->count; i++)
     {
@@ -820,6 +884,10 @@ ea_free(ea_list *o)
   if (o)
     {
       ASSERT(!o->next);
+#ifdef CONFIG_FAST_HELPERS
+      if (o->flags & EALF_INDEXED)
+	return mb_free((struct ea_index *) o - 1);
+#endif
       mb_free(o);
     }
 }
