@@ -12,6 +12,7 @@
 #include "filter/filter.h"
 #include "filter/data.h"
 #include "conf/conf.h"
+#include <limits.h>
 
 #define MAX_TREE_HEIGHT 13
 
@@ -288,6 +289,42 @@ t_find_ranges(void)
   return 1;
 }
 
+static int
+t_case_index(void)
+{
+  start_conf_env();
+  struct f_tree *labels = new_tree(0);
+  labels->from.type = labels->to.type = T_VOID;
+  struct f_tree *otherwise = labels;
+  for (uint slot = 0; slot < 5; slot++)
+  {
+    struct f_tree *label = new_tree(UINT_MAX - 2 - slot * 4);
+    label->to.val.i += 2;
+    label->left = labels;
+    labels = label;
+  }
+  struct f_tree *root = build_tree(labels, false);
+  bt_assert(root);
+#ifdef CONFIG_FILTER_IR_OPT
+  bt_assert(root->index);
+#endif
+  struct f_val key = { .type = T_VOID };
+  bt_assert(find_tree(root, &key) == otherwise);
+  key.type = T_INT;
+  for (uint offset = 0; offset < 25; offset++)
+  {
+    key.val.i = UINT_MAX - offset;
+    const struct f_tree *label = find_tree(root, &key);
+    if (offset < 20 && offset % 4 != 3)
+      bt_assert(label && label->to.val.i == UINT_MAX - offset / 4 * 4);
+    else
+      bt_assert(!label);
+  }
+  key.val.i = 0;
+  bt_assert(!find_tree(root, &key));
+  return 1;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -297,6 +334,7 @@ main(int argc, char *argv[])
   bt_test_suite(t_balancing_random, "Balancing random unbalanced trees");
   bt_test_suite(t_find, "Finding values in trees");
   bt_test_suite(t_find_ranges, "Finding values in trees with random ranged values");
+  bt_test_suite(t_case_index, "Dispatch integer intervals, holes and else at UINT_MAX");
 
   return bt_exit_value();
 }

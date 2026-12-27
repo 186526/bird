@@ -12,13 +12,51 @@
 #include "filter/filter.h"
 #include "filter/data.h"
 
-#ifdef CONFIG_FAST_HELPERS
+#if defined(CONFIG_FAST_HELPERS) || defined(CONFIG_FILTER_IR_OPT)
 struct f_tree_index {
   uint base, size, ranges;
   bool dense;
+  const struct f_tree *otherwise;
   const struct f_tree *entries[];
 };
 
+#ifdef CONFIG_FILTER_IR_OPT
+/* Case labels are sorted, disjoint and share their original command lines.
+ * Skip the leading T_VOID label and leave holes for the usual else lookup. */
+static struct f_tree_index *
+index_cases(struct f_tree **nodes, uint count)
+{
+  const struct f_tree *otherwise = NULL;
+  if (nodes[0]->from.type == T_VOID)
+  {
+    otherwise = *nodes++;
+    count--;
+  }
+  if (count < 4 || count > (1u << 20))
+    return NULL;
+  for (uint pos = 0; pos < count; pos++)
+    if (nodes[pos]->from.type != T_INT || nodes[pos]->to.type != T_INT ||
+        nodes[pos]->from.val.i > nodes[pos]->to.val.i)
+      return NULL;
+
+  uint base = nodes[0]->from.val.i;
+  uint width = nodes[count-1]->to.val.i - base;
+  if (width >= 4 * count)
+    return NULL;
+  uint size = width + 1;
+  struct f_tree_index *index = cfg_allocz(sizeof(*index) + size * sizeof(nodes[0]));
+  *index = (struct f_tree_index) { .base = base, .size = size, .dense = true, .otherwise = otherwise };
+  for (uint pos = 0; pos < count; pos++)
+  {
+    uint end = nodes[pos]->to.val.i - base;
+    for (uint slot = nodes[pos]->from.val.i - base; slot <= end; slot++)
+      index->entries[slot] = nodes[pos];
+  }
+  return index;
+}
+#endif
+
+#ifdef CONFIG_FAST_HELPERS
 static inline uint
 tree_hash(const struct f_val *key)
 {
@@ -53,7 +91,7 @@ index_tree(struct f_tree **nodes, uint count)
   bool dense = type == T_INT && !ranges && nodes[count-1]->to.val.i - base < 2 * count;
   if (dense) size = nodes[count-1]->to.val.i - base + 1;
   struct f_tree_index *index = cfg_allocz(sizeof(*index) + (size + ranges) * sizeof(nodes[0]));
-  *index = (struct f_tree_index) { base, size, ranges, dense };
+  *index = (struct f_tree_index) { .base = base, .size = size, .ranges = ranges, .dense = dense };
   uint range = size;
   for (uint pos = 0; pos < count; pos++)
   {
@@ -69,6 +107,7 @@ index_tree(struct f_tree **nodes, uint count)
   }
   return index;
 }
+#endif
 
 static const struct f_tree *
 find_indexed(const struct f_tree_index *index, const struct f_val *key)
@@ -78,6 +117,7 @@ find_indexed(const struct f_tree_index *index, const struct f_val *key)
     uint slot = key->val.i - index->base;
     return slot < index->size ? index->entries[slot] : NULL;
   }
+#ifdef CONFIG_FAST_HELPERS
   uint slot = tree_hash(key) & (index->size - 1);
   while (index->entries[slot])
   {
@@ -94,6 +134,7 @@ find_indexed(const struct f_tree_index *index, const struct f_val *key)
     else if (val_compare(&node->to, key) < 0) low = mid + 1;
     else return node;
   }
+#endif
   return NULL;
 }
 #endif
@@ -115,9 +156,12 @@ find_tree(const struct f_tree *t, const struct f_val *val)
 {
   if (!t)
     return NULL;
-#ifdef CONFIG_FAST_HELPERS
-  if (t->index && t->from.type == val->type)
-    return find_indexed(t->index, val);
+#if defined(CONFIG_FAST_HELPERS) || defined(CONFIG_FILTER_IR_OPT)
+  if (t->index)
+  {
+    if (val->type == T_VOID) return t->index->otherwise;
+    if (t->from.type == val->type) return find_indexed(t->index, val);
+  }
 #endif
   if ((val_compare(&(t->from), val) != 1) &&
       (val_compare(&(t->to), val) != -1))
@@ -237,8 +281,13 @@ build_tree(struct f_tree *from, bool merge)
   }
 
   root = build_tree_rec(buf, 0, wpos + 1);
+#ifdef CONFIG_FILTER_IR_OPT
+  if (!merge)
+    root->index = index_cases(buf, wpos + 1);
+#endif
 #ifdef CONFIG_FAST_HELPERS
-  root->index = index_tree(buf, wpos + 1);
+  if (!root->index)
+    root->index = index_tree(buf, wpos + 1);
 #endif
 
 done:

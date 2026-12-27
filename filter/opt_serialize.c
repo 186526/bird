@@ -4,6 +4,7 @@
 #include "lib/unaligned.h"
 #include "filter/opt_ir.h"
 #include "filter/filter.h"
+#include "filter/f-inst.h"
 #include "filter/data.h"
 #include <string.h>
 #if defined(__i386__) || defined(__x86_64__)
@@ -129,6 +130,18 @@ hash_ranges(struct hash_context *ctx, const struct f_tree *tree)
 }
 
 static void
+hash_cases(struct hash_context *ctx, const struct f_tree *tree)
+{
+  if (!tree) return;
+  hash_cases(ctx, tree->left);
+  hash_key(ctx, &tree->from);
+  hash_key(ctx, &tree->to);
+  const struct f_line *line = tree->data;
+  hash_key(ctx, &line->items[0].i_FI_CONSTANT.val);
+  hash_cases(ctx, tree->right);
+}
+
+static void
 hash_mask(struct hash_context *ctx, const struct f_path_mask *mask)
 {
   hash_word(ctx, mask->len);
@@ -197,6 +210,13 @@ fc_digest(const struct fc_program *program, const char *version, const char *opt
   hash_word(&ctx, program->match_count);
   for (uint pos = 0; pos < program->match_count; pos++)
     hash_match(&ctx, program->matches[pos]);
+  hash_word(&ctx, program->case_count);
+  for (uint pos = 0; pos < program->case_count; pos++)
+  {
+    hash_word(&ctx, program->cases[pos].selector);
+    hash_cases(&ctx, program->cases[pos].tree);
+    hash_word(&ctx, UINT32_MAX);
+  }
   hash_word(&ctx, ir->count);
   for (uint pos = 0; pos < ir->count; pos++)
   {

@@ -12,7 +12,7 @@
 enum read_kind {
   READ_LENGTH = 100, READ_PREFIX, READ_FIRST, READ_LAST, READ_PATH_LEN,
   READ_CLIST_LEN, READ_ECLIST_LEN, READ_LCLIST_LEN, READ_FIRST_SET, READ_LAST_SET,
-  READ_DEFINED, READ_MATCH = 128
+  READ_DEFINED, READ_CASE, READ_MATCH = 128
 };
 struct value_slot { uint index; enum f_type type; };
 /* Each bit identifies one conditional branch whose target is still unknown.
@@ -26,6 +26,8 @@ struct builder {
   struct predicate pending;
   const struct f_val *matches[BIRD_FC_SLOTS];
   uint match_count;
+  struct fc_case cases[BIRD_FC_SLOTS];
+  uint case_count;
 };
 
 static uint
@@ -276,14 +278,64 @@ boolean_return(const struct f_line *line)
 
 #ifdef CONFIG_FILTER_IR_OPT
 static int
+constant_cases(const struct f_tree *tree)
+{
+  if (!tree) return 1;
+  const struct f_line *line = tree->data;
+  return (tree->from.type == T_INT || tree->from.type == T_VOID) &&
+    tree->to.type == tree->from.type && line && line->len == 2 &&
+    line->items[0].fi_code == FI_CONSTANT && line->items[0].i_FI_CONSTANT.val.type == T_INT &&
+    line->items[1].fi_code == FI_RETURN && constant_cases(tree->left) && constant_cases(tree->right);
+}
+
+/* Keep the next selector lazy. A previous case may already have returned,
+ * so evaluating all attributes before dispatch would waste the common hit. */
+static int
+inline_cases(struct builder *builder, const struct f_line *fn)
+{
+  uint first = builder->case_count;
+  struct f_val otherwise = { .type = T_VOID };
+  for (uint pos = 0; pos < fn->len; pos++)
+  {
+    const struct f_line_item *item = fn->items + pos;
+    if (item->fi_code != FI_CONSTANT || item->i_FI_CONSTANT.val.type != T_ROUTE ||
+        item->i_FI_CONSTANT.val.val.rte || builder->case_count == BIRD_FC_SLOTS)
+      return 0;
+
+    /* Reuse the normal attribute recognizer, but do not emit its read. */
+    uint count = builder->count;
+    if (!route_read(builder, fn, &pos)) return 0;
+    struct value_slot key = builder->stack[--builder->top];
+    struct bird_fc_insn selector = builder->code[key.index];
+    builder->count = count;
+    if (key.type != T_INT || selector.op != FC_READ || ++pos >= fn->len ||
+        fn->items[pos].fi_code != FI_SWITCH)
+      return 0;
+
+    const struct f_tree *tree = fn->items[pos].i_FI_SWITCH.tree;
+    if (!constant_cases(tree)) return 0;
+    builder->cases[builder->case_count++] = (struct fc_case) { selector.imm, tree };
+    if (find_tree(tree, &otherwise))
+    {
+      uint id = READ_CASE | (first << 8) | (builder->case_count << 16);
+      return push(builder, (struct bird_fc_insn) { .op = FC_READ, .imm = id }, T_INT);
+    }
+  }
+  return 0;
+}
+
+static int
 inline_call(struct builder *builder, const struct f_line_item *item, uint depth)
 {
   const struct f_line *fn = item->i_FI_CALL.sym->function;
   if (depth >= 4 || fn->args || fn->vars || fn->len < 2 || fn->len > 48 ||
-      fn->items[fn->len-1].fi_code != FI_RETURN || !builder->top ||
+      !builder->top ||
       builder->stack[builder->top-1].type != T_VOID || (item->flags & FIF_RECURSIVE))
     return 0;
   uint base = --builder->top;
+  if (fn->items[fn->len-1].fi_code == FI_SWITCH && fn->return_type == T_INT)
+    return inline_cases(builder, fn);
+  if (fn->items[fn->len-1].fi_code != FI_RETURN) return 0;
   struct predicate returns = {};
   int guarded = 0;
   for (uint part = 0; part < fn->len - 1; part++)
@@ -420,6 +472,7 @@ lower(struct builder *builder, struct fc_program *program)
     if (paths == 2) return 1;
     checkpoint = builder->count;
     program->match_count = builder->match_count;
+    program->case_count = builder->case_count;
     program->resume_pc = pos + 1;
   }
 
@@ -427,6 +480,7 @@ lower(struct builder *builder, struct fc_program *program)
    * The interpreter executes the remaining statements exactly once. */
   if (!checkpoint) return 0;
   builder->match_count = program->match_count;
+  builder->case_count = program->case_count;
   builder->count = checkpoint;
   builder->code[builder->count++] = (struct bird_fc_insn) { .op = FC_STEP, .imm = program->resume_pc };
   program->pure = 0;
@@ -453,6 +507,12 @@ fc_lower(struct config *cfg, struct filter *filter)
     result.matches = lp_alloc(cfg->mem, bytes);
     result.match_count = b.match_count;
     memcpy(result.matches, b.matches, bytes);
+  }
+  if (b.case_count)
+  {
+    uint bytes = b.case_count * sizeof(*b.cases);
+    result.cases = memcpy(lp_alloc(cfg->mem, bytes), b.cases, bytes);
+    result.case_count = b.case_count;
   }
   result.ir = (struct f_opt_ir) { sizeof(result.ir), b.count, code, filter_name(filter) };
   *program = result;
@@ -498,6 +558,29 @@ list_match(struct f_eval_ctx *ctx, const eattr *attr, uint id)
   return !!val_in_range(constant, &list);
 }
 
+static uint
+case_value(struct f_eval_ctx *ctx, uint id)
+{
+  uint end = id >> 16;
+  for (uint pos = (id >> 8) & 255; pos < end; pos++)
+  {
+    const struct fc_case *entry = ctx->program->cases + pos;
+    struct f_val key = { .type = T_INT, .val.i = fc_read(ctx, entry->selector) };
+    const struct f_tree *arm = find_tree(entry->tree, &key);
+    if (!arm && pos + 1 == end)
+    {
+      key.type = T_VOID;
+      arm = find_tree(entry->tree, &key);
+    }
+    if (arm)
+    {
+      const struct f_line *line = arm->data;
+      return line->items[0].i_FI_CONSTANT.val.val.i;
+    }
+  }
+  bug("Incomplete integer case");
+}
+
 uint32_t
 fc_read(struct f_eval_ctx *ctx, uint32_t id)
 {
@@ -506,6 +589,7 @@ fc_read(struct f_eval_ctx *ctx, uint32_t id)
   switch (kind)
   {
   case READ_LENGTH: return net_pxlen(ctx->route->net->n.addr);
+  case READ_CASE: return case_value(ctx, id);
   case READ_PREFIX:
     return trie_match_net(ctx->program->matches[id >> 24]->val.ti, ctx->route->net->n.addr);
   case SA_SOURCE: return attrs->source;
@@ -536,6 +620,7 @@ fc_read(struct f_eval_ctx *ctx, uint32_t id)
 const void *
 fc_prefetch(struct f_eval_ctx *ctx, uint32_t id)
 {
+  if ((id & 255) == READ_CASE) id = ctx->program->cases[(id >> 8) & 255].selector;
   if ((id & 255) == READ_PREFIX) return ctx->program->matches[id >> 24]->val.ti;
   if (id == READ_LENGTH) return ctx->route->net;
   return id >> 8 ? (void *) ctx->route->attrs->eattrs : (void *) ctx->route->attrs;

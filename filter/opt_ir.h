@@ -4,6 +4,11 @@
 struct filter;
 struct config;
 
+struct fc_case {
+  uint32_t selector;
+  const struct f_tree *tree;
+};
+
 struct fc_program {
   struct f_opt_ir ir;
   struct bird_fc_compiled *compiled;
@@ -11,6 +16,8 @@ struct fc_program {
   const struct f_line *root;
   const struct f_val **matches;
   uint32_t match_count;
+  const struct fc_case *cases;
+  uint32_t case_count;
   uint32_t resume_pc;
   int pure;
 };
