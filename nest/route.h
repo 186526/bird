@@ -267,6 +267,7 @@ typedef struct rte {
   u32 id;				/* Table specific route id */
   byte flags;				/* Flags (REF_...) */
   byte pflags;				/* Protocol-specific flags */
+  byte import_verdict;			/* Consumed once on temporary input routes */
   btime lastmod;			/* Last modified */
 } rte;
 

@@ -1658,6 +1658,9 @@ bgp_free_bucket_table(struct bgp_channel *c)
   WALK_LIST_FIRST(b, c->bucket_queue)
   {
     rem_node(&b->send_node);
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+    mb_free(b->encoded);
+#endif
     mb_free(b);
   }
 
@@ -1740,12 +1743,19 @@ bgp_free_bucket(struct bgp_channel *c, struct bgp_bucket *b)
 {
   rem_node(&b->send_node);
   HASH_REMOVE2(c->bucket_hash, RBH, c->pool, b);
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  mb_free(b->encoded);
+#endif
   mb_free(b);
 }
 
 void
 bgp_defer_bucket(struct bgp_channel *c, struct bgp_bucket *b)
 {
+#ifdef CONFIG_BGP_REORDERING
+  if (++b->burst < 4) return;
+  b->burst = 0;
+#endif
   rem_node(&b->send_node);
   add_tail(&c->bucket_queue, &b->send_node);
 }

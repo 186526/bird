@@ -24,6 +24,7 @@
 #include "lib/socket.h"
 
 #include "nest/cli.h"
+#include "filter/compiler.h"
 
 #include "bgp.h"
 #include "proto/bmp/bmp.h"
@@ -1734,11 +1735,73 @@ bgp_encode_nlri_ip4(struct bgp_write_state *s, struct bgp_bucket *buck, byte *bu
   return pos - buf;
 }
 
+/* Peek only plain IP NLRIs. Leave malformed input at the original decoder
+ * so its error reporting and the order of earlier updates stay intact. */
+static uint
+bgp_batch_ip(struct bgp_parse_state *s, byte *pos, uint len, rta *attrs)
+{
+  struct channel *channel = &s->channel->c;
+  if (!attrs || s->add_path || s->mpls || channel->in_table ||
+      !fc_can_batch(channel->in_filter))
+    return 0;
+
+  struct { net network; net_addr_union address; } nodes[8];
+  rte *routes[8];
+  uint count = 0, used = 0, results[8];
+  int v4 = channel->net_type == NET_IP4;
+  while (used < len && count < ARRAY_SIZE(nodes))
+  {
+    uint bits = pos[used], bytes = (bits + 7) / 8;
+    if (bits > (v4 ? 32u : 128u) || bytes >= len - used) break;
+    net_addr *addr = nodes[count].network.n.addr;
+    if (v4)
+    {
+      ip4_addr ip = IP4_NONE;
+      memcpy(&ip, pos + used + 1, bytes);
+      nodes[count].address.ip4 = NET_ADDR_IP4(ip4_ntoh(ip), bits);
+      net_normalize_ip4(&nodes[count].address.ip4);
+    }
+    else
+    {
+      ip6_addr ip = IP6_NONE;
+      memcpy(&ip, pos + used + 1, bytes);
+      nodes[count].address.ip6 = NET_ADDR_IP6(ip6_ntoh(ip), bits);
+      net_normalize_ip6(&nodes[count].address.ip6);
+    }
+    for (uint prev = 0; prev < count; prev++)
+      if (net_equal(nodes[prev].network.n.addr, addr)) goto submit;
+    used += bytes + 1;
+    count++;
+  }
+submit:
+  if (count < 2) return 0;
+  if (!s->cached_rta)
+  {
+    ea_list *saved = attrs->eattrs;
+    s->cached_rta = rta_lookup(attrs);
+    attrs->eattrs = saved;
+  }
+  for (uint lane = 0; lane < count; lane++)
+  {
+    routes[lane] = rte_get_temp(rta_clone(s->cached_rta), s->last_src);
+    routes[lane]->net = &nodes[lane].network;
+  }
+  uint done = fc_batch(channel->in_filter, routes, count, results);
+  for (uint lane = 0; lane < count; lane++)
+  {
+    if (lane < done) routes[lane]->import_verdict = results[lane];
+    rte_update2(channel, nodes[lane].network.n.addr, routes[lane], s->last_src);
+  }
+  return used;
+}
+
 static void
 bgp_decode_nlri_ip4(struct bgp_parse_state *s, byte *pos, uint len, rta *a)
 {
   while (len)
   {
+    uint used = bgp_batch_ip(s, pos, len, a);
+    if (used) { ADVANCE(pos, len, used); continue; }
     net_addr_ip4 net;
     u32 path_id = 0;
 
@@ -1827,6 +1890,8 @@ bgp_decode_nlri_ip6(struct bgp_parse_state *s, byte *pos, uint len, rta *a)
 {
   while (len)
   {
+    uint used = bgp_batch_ip(s, pos, len, a);
+    if (used) { ADVANCE(pos, len, used); continue; }
     net_addr_ip6 net;
     u32 path_id = 0;
 
@@ -2882,6 +2947,32 @@ bgp_update_next_hop(struct bgp_export_state *s, eattr *a, ea_list **to)
 
 #define MAX_ATTRS_LENGTH (end-buf+BGP_HEADER_LENGTH - 1024)
 
+static int
+bgp_encode_bucket(struct bgp_write_state *s, struct bgp_bucket *bucket, byte *buf, byte *end)
+{
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  /* Session capabilities and the export list are fixed during bucket lifetime.
+   * MP_REACH next hops and MPLS labels are consumed separately by NLRI encoders. */
+  if (!s->sham && !s->mpls && bucket->encoded)
+  {
+    if (bucket->encoded_len > end - buf) return -1;
+    if (s->mp_reach) s->mp_next_hop = bgp_find_attr(bucket->eattrs, BA_NEXT_HOP);
+    memcpy(buf, bucket->encoded, bucket->encoded_len);
+    return bucket->encoded_len;
+  }
+#endif
+  int len = bgp_encode_attrs(s, bucket->eattrs, buf, end);
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  if (!s->sham && !s->mpls && len > 0 && HEAD(bucket->prefixes) != TAIL(bucket->prefixes))
+  {
+    bucket->encoded_len = len;
+    bucket->encoded = mb_alloc(s->channel->pool, len);
+    memcpy(bucket->encoded, buf, len);
+  }
+#endif
+  return len;
+}
+
 static byte *
 bgp_create_ip_reach(struct bgp_write_state *s, struct bgp_bucket *buck, byte *buf, byte *end)
 {
@@ -2895,7 +2986,7 @@ bgp_create_ip_reach(struct bgp_write_state *s, struct bgp_bucket *buck, byte *bu
 
   int lr, la;
 
-  la = bgp_encode_attrs(s, buck->eattrs, buf+4, buf + MAX_ATTRS_LENGTH);
+  la = bgp_encode_bucket(s, buck, buf+4, buf + MAX_ATTRS_LENGTH);
   if (la < 0)
   {
     /* Attribute list too long */
@@ -2943,7 +3034,7 @@ bgp_create_mp_reach(struct bgp_write_state *s, struct bgp_bucket *buck, byte *bu
 
   /* Encode attributes to temporary buffer */
   byte *abuf = alloca(MAX_ATTRS_LENGTH);
-  la = bgp_encode_attrs(s, buck->eattrs, abuf, abuf + MAX_ATTRS_LENGTH);
+  la = bgp_encode_bucket(s, buck, abuf, abuf + MAX_ATTRS_LENGTH);
   if (la < 0)
   {
     /* Attribute list too long */
@@ -3750,18 +3841,33 @@ bgp_schedule_packet(struct bgp_conn *conn, struct bgp_channel *c, int type)
   if ((conn->sk->tpos == conn->sk->tbuf) && !ev_active(conn->tx_ev))
     ev_schedule(conn->tx_ev);
 }
-void
-bgp_kick_tx(void *vconn)
+static void
+bgp_drain_tx(struct bgp_conn *conn)
 {
-  struct bgp_conn *conn = vconn;
-
-  DBG("BGP: kicking TX\n");
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  btime deadline = current_time_now() + 10 MS_;
+#endif
   uint max = 1024;
   while (--max && (bgp_fire_tx(conn) > 0))
-    ;
+  {
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+    if (!(max & 15) && current_time_now() >= deadline)
+    {
+      max = 0;
+      break;
+    }
+#endif
+  }
 
   if (!max && !ev_active(conn->tx_ev))
     ev_schedule(conn->tx_ev);
+}
+
+void
+bgp_kick_tx(void *vconn)
+{
+  DBG("BGP: kicking TX\n");
+  bgp_drain_tx(vconn);
 }
 
 void
@@ -3774,12 +3880,7 @@ bgp_tx(sock *sk)
     bgp_start_timer(conn->send_hold_timer, conn->send_hold_time);
 
   DBG("BGP: TX hook\n");
-  uint max = 1024;
-  while (--max && (bgp_fire_tx(conn) > 0))
-    ;
-
-  if (!max && !ev_active(conn->tx_ev))
-    ev_schedule(conn->tx_ev);
+  bgp_drain_tx(conn);
 }
 
 

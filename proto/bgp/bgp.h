@@ -483,6 +483,11 @@ struct bgp_bucket {
   struct bgp_bucket *next;		/* Node in bucket hash table */
   list prefixes;			/* Prefixes in this bucket (struct bgp_prefix) */
   u32 hash;				/* Hash over extended attributes */
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  byte *encoded;
+  u16 encoded_len;
+  byte burst;
+#endif
   ea_list eattrs[0];			/* Per-bucket extended attributes */
 };
 

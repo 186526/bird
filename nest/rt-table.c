@@ -105,6 +105,7 @@
 #include "lib/string.h"
 #include "conf/conf.h"
 #include "filter/filter.h"
+#include "filter/compiler.h"
 #include "filter/data.h"
 #include "lib/hash.h"
 #include "lib/string.h"
@@ -656,6 +657,7 @@ rte_get_temp(rta *a, struct rte_src *src)
   e->id = 0;
   e->flags = 0;
   e->pflags = 0;
+  e->import_verdict = 0;
   rt_lock_source(e->src = src);
   return e;
 }
@@ -1676,6 +1678,8 @@ rte_update2(struct channel *c, const net_addr *n, rte *new, struct rte_src *src)
 
       new->net = nn;
       new->sender = c;
+      uint verdict = new->import_verdict;
+      new->import_verdict = 0;
 
       stats->imp_updates_received++;
       if (!rte_validate(new))
@@ -1698,7 +1702,8 @@ rte_update2(struct channel *c, const net_addr *n, rte *new, struct rte_src *src)
 	}
       else if (filter)
 	{
-	  int fr = f_run(filter, &new, rte_update_pool, 0);
+	  int ff = !c->in_keep_filtered ? FF_DISCARD_REJECT : 0;
+	  int fr = verdict ?: f_run(filter, &new, rte_update_pool, ff);
 	  if (fr > F_ACCEPT)
 	  {
 	    stats->imp_updates_filtered++;
