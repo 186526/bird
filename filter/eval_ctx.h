@@ -9,9 +9,14 @@ struct f_eval_ctx {
   struct rte *route;
   const struct fc_program *program;
   u64 *ir_steps;
+  struct ea_list *edited;
 #ifdef CONFIG_FAST_HELPERS
   struct f_path_cache path;
 #endif
 };
+
+struct f_line_item;
+struct linpool *fc_edit_pool(struct f_eval_ctx *ctx);
+void fc_store_edit(struct f_eval_ctx *ctx, const struct f_line_item *item, uintptr_t value);
 
 #endif

@@ -43,6 +43,7 @@
 #include "filter/filter.h"
 #include "filter/f-inst.h"
 #include "filter/compiler.h"
+#include "filter/eval_ctx.h"
 #include "filter/data.h"
 #include "filter/path_cache.h"
 
@@ -272,6 +273,26 @@ f_stage_eattrs(struct filter_state *fs)
   }
 #endif
   f_rta_cow(fs);
+}
+
+struct linpool *
+fc_edit_pool(struct f_eval_ctx *ctx)
+{
+  return ctx->state->pool;
+}
+
+void
+fc_store_edit(struct f_eval_ctx *ctx, const struct f_line_item *item, uintptr_t value)
+{
+  struct filter_state *state = ctx->state;
+  const struct f_dynamic_attr attr = item->i_FI_EA_SET.da;
+  if (!state->eattrs)
+    f_cache_eattrs(state);
+  f_stage_eattrs(state);
+  eattr *result = ea_set_attr(state->eattrs, state->pool, attr.ea_code, attr.flags, attr.type, value);
+  result->fresh = result->originated = 1;
+  ctx->edited = *state->eattrs;
+  ctx->route = *state->rte;
 }
 
 static struct tbf rl_runtime_err = TBF_DEFAULT_LOG_LIMITS;

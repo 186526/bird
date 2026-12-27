@@ -12,7 +12,7 @@
 enum read_kind {
   READ_LENGTH = 100, READ_PREFIX, READ_FIRST, READ_LAST, READ_PATH_LEN,
   READ_CLIST_LEN, READ_ECLIST_LEN, READ_LCLIST_LEN, READ_FIRST_SET, READ_LAST_SET,
-  READ_DEFINED, READ_CASE, READ_MATCH = 128
+  READ_DEFINED, READ_CASE, APPLY_EDIT, READ_MATCH = 128
 };
 struct value_slot { uint index; enum f_type type; };
 /* Each bit identifies one conditional branch whose target is still unknown.
@@ -28,6 +28,8 @@ struct builder {
   uint match_count;
   struct fc_case cases[BIRD_FC_SLOTS];
   uint case_count;
+  struct fc_edit edits[BIRD_FC_SLOTS];
+  uint edit_count;
 };
 
 static uint
@@ -328,7 +330,7 @@ static int
 inline_call(struct builder *builder, const struct f_line_item *item, uint depth)
 {
   const struct f_line *fn = item->i_FI_CALL.sym->function;
-  if (depth >= 4 || fn->args || fn->vars || fn->len < 2 || fn->len > 48 ||
+  if (depth >= 4 || fn->args || fn->vars || fn->len < 2 || fn->len > BIRD_FC_SLOTS ||
       !builder->top ||
       builder->stack[builder->top-1].type != T_VOID || (item->flags & FIF_RECURSIVE))
     return 0;
@@ -341,6 +343,15 @@ inline_call(struct builder *builder, const struct f_line_item *item, uint depth)
   for (uint part = 0; part < fn->len - 1; part++)
   {
     const struct f_line_item *step = fn->items + part;
+    if (step->fi_code == FI_CONSTANT && builder->top == base && !has_edges(builder) &&
+        builder->count < BIRD_FC_SLOTS &&
+        fc_parse_edit(fn, &part, &builder->edits[builder->edit_count]))
+    {
+      uint id = APPLY_EDIT | (builder->edit_count++ << 8);
+      builder->code[builder->count++] = (struct bird_fc_insn) { .op = FC_READ, .imm = id };
+      builder->first_read = builder->count;
+      continue;
+    }
     if (step->fi_code != FI_CONDITION)
     {
       if (!expression(builder, fn, &part, depth + 1)) return 0;
@@ -473,6 +484,7 @@ lower(struct builder *builder, struct fc_program *program)
     checkpoint = builder->count;
     program->match_count = builder->match_count;
     program->case_count = builder->case_count;
+    program->edit_count = builder->edit_count;
     program->resume_pc = pos + 1;
   }
 
@@ -481,6 +493,7 @@ lower(struct builder *builder, struct fc_program *program)
   if (!checkpoint) return 0;
   builder->match_count = program->match_count;
   builder->case_count = program->case_count;
+  builder->edit_count = program->edit_count;
   builder->count = checkpoint;
   builder->code[builder->count++] = (struct bird_fc_insn) { .op = FC_STEP, .imm = program->resume_pc };
   program->pure = 0;
@@ -513,6 +526,13 @@ fc_lower(struct config *cfg, struct filter *filter)
     uint bytes = b.case_count * sizeof(*b.cases);
     result.cases = memcpy(lp_alloc(cfg->mem, bytes), b.cases, bytes);
     result.case_count = b.case_count;
+  }
+  if (b.edit_count)
+  {
+    uint bytes = b.edit_count * sizeof(*b.edits);
+    result.edits = memcpy(lp_alloc(cfg->mem, bytes), b.edits, bytes);
+    result.edit_count = b.edit_count;
+    result.pure = 0;
   }
   result.ir = (struct f_opt_ir) { sizeof(result.ir), b.count, code, filter_name(filter) };
   *program = result;
@@ -550,7 +570,7 @@ list_match(struct f_eval_ctx *ctx, const eattr *attr, uint id)
   if (attr && (list.type == T_CLIST || list.type == T_LCLIST) &&
       attr->u.ptr->length >= 16 * sizeof(u32))
   {
-    u64 bloom = ea_bloom(ctx->route->attrs->eattrs, attr);
+    u64 bloom = ea_bloom(ctx->edited ?: ctx->route->attrs->eattrs, attr);
     uint key = list.type == T_CLIST ? constant->val.i : constant->val.lc.asn;
     if (bloom && !(bloom & (UINT64_C(1) << (u32_hash(key) >> 26)))) return 0;
   }
@@ -590,6 +610,9 @@ fc_read(struct f_eval_ctx *ctx, uint32_t id)
   {
   case READ_LENGTH: return net_pxlen(ctx->route->net->n.addr);
   case READ_CASE: return case_value(ctx, id);
+  case APPLY_EDIT:
+    fc_apply_edit(ctx, ctx->program->edits + (id >> 8));
+    return 0;
   case READ_PREFIX:
     return trie_match_net(ctx->program->matches[id >> 24]->val.ti, ctx->route->net->n.addr);
   case SA_SOURCE: return attrs->source;
@@ -599,7 +622,7 @@ fc_read(struct f_eval_ctx *ctx, uint32_t id)
   case SA_WEIGHT: return attrs->nh.weight + 1;
   }
 
-  const eattr *attr = ea_find(attrs->eattrs, (id >> 8) & EA_CODE_MASK);
+  const eattr *attr = ea_find(ctx->edited ?: attrs->eattrs, (id >> 8) & EA_CODE_MASK);
   if (kind >= READ_MATCH) return list_match(ctx, attr, id);
   if (kind == READ_DEFINED) return attr && attr->u.ptr != &null_adata;
   const adata *data = attr ? attr->u.ptr : &null_adata;

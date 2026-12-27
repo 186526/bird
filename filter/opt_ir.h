@@ -3,6 +3,17 @@
 #include "filter/compiler_plugin.h"
 struct filter;
 struct config;
+struct f_line;
+struct f_line_item;
+
+struct fc_edit {
+  const struct f_line_item *target;
+  const struct f_val *operand;
+  uint32_t operation, asn, data1, path_code;
+};
+
+int fc_parse_edit(const struct f_line *line, uint32_t *pos, struct fc_edit *edit);
+void fc_apply_edit(struct f_eval_ctx *ctx, const struct fc_edit *edit);
 
 struct fc_case {
   uint32_t selector;
@@ -18,6 +29,8 @@ struct fc_program {
   uint32_t match_count;
   const struct fc_case *cases;
   uint32_t case_count;
+  const struct fc_edit *edits;
+  uint32_t edit_count;
   uint32_t resume_pc;
   int pure;
 };

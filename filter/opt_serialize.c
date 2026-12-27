@@ -217,6 +217,20 @@ fc_digest(const struct fc_program *program, const char *version, const char *opt
     hash_cases(&ctx, program->cases[pos].tree);
     hash_word(&ctx, UINT32_MAX);
   }
+  hash_word(&ctx, program->edit_count);
+  for (uint pos = 0; pos < program->edit_count; pos++)
+  {
+    const struct fc_edit *edit = program->edits + pos;
+    const struct f_dynamic_attr attr = edit->target->i_FI_EA_SET.da;
+    hash_word(&ctx, attr.ea_code);
+    hash_word(&ctx, attr.flags);
+    hash_word(&ctx, attr.type);
+    hash_word(&ctx, edit->operation);
+    hash_word(&ctx, edit->asn);
+    hash_word(&ctx, edit->data1);
+    hash_word(&ctx, edit->path_code);
+    if (edit->operand) hash_match(&ctx, edit->operand);
+  }
   hash_word(&ctx, ir->count);
   for (uint pos = 0; pos < ir->count; pos++)
   {
