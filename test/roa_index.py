@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare live ROA decisions before and after changing individual sources."""
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import time
 
@@ -62,14 +63,81 @@ def exercise(command):
     expect(command, "2001:db8:1:2::1/128", 44, "VALID")
 
 
+def large_config():
+    routes = "\n".join(f"route 100.{slot >> 8}.{slot & 255}.0/24 max 32 as 65001;"
+                       for slot in range(65535))
+    return CONFIG + """
+protocol static bulk4 { disabled; roa4 { table r4; };
+""" + routes + """
+}
+protocol static boundary4 { disabled; roa4 { table r4; };
+  route 100.1.0.0/16 max 24 as 65002;
+}
+protocol static short4 { disabled; roa4 { table r4; };
+  route 0.0.0.0/0 max 20 as 65003;
+  route 100.0.0.0/8 max 32 as 65004;
+  route 100.0.0.0/15 max 32 as 65005;
+}
+protocol static narrow4 { disabled; roa4 { table r4; };
+  route 101.2.0.0/17 max 31 as 65006;
+  route 101.2.3.4/32 max 32 as 65007;
+}
+"""
+
+
+def wait_directory(command, records, active):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        response = command("show memory")
+        result = re.search(r"ROA index r4: (\d+) records, (\d+) bytes, .*direct /16 (\d+)", response)
+        if result and int(result[1]) == records and bool(int(result[3])) == active:
+            return int(result[2])
+        time.sleep(.02)
+    raise RuntimeError(response)
+
+
+def exercise_directory(command):
+    command("enable bulk4")
+    wait_directory(command, 65535, False)
+    expect(command, "100.1.2.0/24", 65001, "VALID")
+    command("enable boundary4")
+    wait_directory(command, 65536, True)
+    expect(command, "100.1.2.0/24", 65001, "VALID")
+    expect(command, "100.1.2.0/24", 65002, "VALID")
+    expect(command, "100.1.2.0/25", 65002, "INVALID")
+    expect(command, "100.1.2.0/24", 0, "INVALID")
+    expect(command, "100.255.255.0/24", 65001, "UNKNOWN")
+    command("enable short4")
+    wait_directory(command, 65539, True)
+    expect(command, "0.0.0.0/0", 65003, "VALID")
+    expect(command, "100.1.0.0/16", 65002, "VALID")
+    expect(command, "100.1.16.0/20", 65003, "VALID")
+    expect(command, "100.1.2.0/24", 65004, "VALID")
+    expect(command, "100.1.2.0/24", 65005, "VALID")
+    expect(command, "100.2.2.0/24", 65005, "INVALID")
+    command("disable short4")
+    command("disable boundary4")
+    wait_directory(command, 65535, True)
+    for _ in range(2):
+        command("enable narrow4")
+        expect(command, "101.2.3.4/32", 65007, "VALID")
+        expect(command, "101.2.3.4/32", 65006, "INVALID")
+        expect(command, "101.2.3.4/31", 65006, "VALID")
+        command("disable narrow4")
+        expect(command, "101.2.3.4/32", 65007, "UNKNOWN")
+    command("disable bulk4")
+    check(wait_directory(command, 0, False) == 0, "empty IPv4 index retained pages")
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         tmp = Path(directory)
         config = tmp / "bird.conf"
-        config.write_text(CONFIG)
+        config.write_text(large_config())
         proc, command = start(Path.cwd(), tmp, tmp / "cache", config)
         try:
             wait_ready(proc, tmp / "ctl")
             exercise(command)
+            exercise_directory(command)
         finally:
             stop(proc)
