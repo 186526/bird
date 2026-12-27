@@ -476,7 +476,7 @@
   INST(FI_MATCH, 2, 1) {
     ARG_ANY(1);
     ARG_ANY(2);
-    int i = val_in_range(&v1, &v2);
+    int i = FID_HIC(,f_in_range(fs, &v1, &v2),val_in_range(&v1, &v2));
     if (i == F_CMP_ERROR)
       runtime( "~ applied on unknown type pair" );
     RESULT(T_BOOL, i, !!i);
@@ -485,7 +485,7 @@
   INST(FI_NOT_MATCH, 2, 1) {
     ARG_ANY(1);
     ARG_ANY(2);
-    int i = val_in_range(&v1, &v2);
+    int i = FID_HIC(,f_in_range(fs, &v1, &v2),val_in_range(&v1, &v2));
     if (i == F_CMP_ERROR)
       runtime( "!~ applied on unknown type pair" );
     RESULT(T_BOOL, i, !i);
@@ -870,6 +870,12 @@
 	break;
       }
 
+      if ((e->type == EAF_TYPE_INT_SET || e->type == EAF_TYPE_LC_SET) &&
+	  e->u.ptr->length >= 16 * sizeof(u32))
+      {
+	fs->bloom_data = e->u.ptr;
+	fs->bloom = ea_bloom(eal, e);
+      }
       switch (e->type & EAF_TYPE_MASK) {
       case EAF_TYPE_INT:
 	RESULT_(da.f_type, i, e->u.data);
@@ -988,7 +994,7 @@
 	bug("Unknown dynamic attribute type");
       }
 
-      f_rta_cow(fs);
+      f_stage_eattrs(fs);
       l->next = *fs->eattrs;
       *fs->eattrs = l;
     }
@@ -999,7 +1005,7 @@
     ACCESS_RTE;
     ACCESS_EATTRS;
 
-    f_rta_cow(fs);
+    f_stage_eattrs(fs);
     ea_unset_attr(fs->eattrs, fs->pool, 1, da.ea_code);
   }
 

@@ -83,6 +83,9 @@ struct filter_state {
 
   /* Cached pointer to ea_list */
   struct ea_list **eattrs;
+  struct ea_list *pending;
+  const adata *bloom_data;
+  u64 bloom;
 
   /* Linpool for adata allocation */
   struct linpool *pool;
@@ -97,8 +100,28 @@ struct filter_state {
   int flags;
 };
 
-_Thread_local static struct filter_state filter_state;
 _Thread_local static struct filter_stack filter_stack;
+
+static inline int
+f_in_range(const struct filter_state *state, const struct f_val *key, const struct f_val *set)
+{
+#ifdef CONFIG_FAST_HELPERS
+  if (state->bloom && (set->type == T_CLIST || set->type == T_LCLIST) &&
+      set->val.ad == state->bloom_data)
+  {
+    uint word;
+    if (set->type == T_CLIST && (key->type == T_PAIR || key->type == T_INT || key->type == T_QUAD))
+      word = key->val.i;
+    else if (set->type == T_LCLIST && key->type == T_LC)
+      word = key->val.lc.asn;
+    else return val_in_range(key, set);
+    if (!(state->bloom & (1ULL << (u32_hash(word) >> 26)))) return 0;
+  }
+#else
+  (void) state;
+#endif
+  return val_in_range(key, set);
+}
 
 void (*bt_assert_hook)(int result, const struct f_line_item *assert);
 
@@ -119,7 +142,7 @@ static inline void f_rte_cow(struct filter_state *fs)
  * rta_cow - prepare rta for modification by filter
  */
 static void
-f_rta_cow(struct filter_state *fs)
+f_copy_rta(struct filter_state *fs)
 {
   if (!rta_is_cached((*fs->rte)->attrs))
     return;
@@ -140,6 +163,32 @@ f_rta_cow(struct filter_state *fs)
 
   /* Re-cache the ea_list */
   f_cache_eattrs(fs);
+}
+
+static void
+f_rta_cow(struct filter_state *fs)
+{
+  f_copy_rta(fs);
+  if (fs->pending)
+  {
+    (*fs->rte)->attrs->eattrs = fs->pending;
+    fs->pending = NULL;
+    f_cache_eattrs(fs);
+  }
+}
+
+static inline void
+f_stage_eattrs(struct filter_state *fs)
+{
+#ifdef CONFIG_FAST_HELPERS
+  if (rta_is_cached((*fs->rte)->attrs))
+  {
+    fs->pending = *fs->eattrs;
+    fs->eattrs = &fs->pending;
+    return;
+  }
+#endif
+  f_rta_cow(fs);
 }
 
 static struct tbf rl_runtime_err = TBF_DEFAULT_LOG_LIMITS;
@@ -280,7 +329,7 @@ f_run_args(const struct filter *filter, struct rte **rte, struct linpool *tmp_po
   DBG( "Running filter `%s'...", filter->name );
 
   /* Initialize the filter state */
-  filter_state = (struct filter_state) {
+  struct filter_state filter_state = {
     .stack = &filter_stack,
     .rte = rte,
     .pool = tmp_pool,
@@ -291,6 +340,9 @@ f_run_args(const struct filter *filter, struct rte **rte, struct linpool *tmp_po
 
   /* Run the interpreter itself */
   enum filter_return fret = interpret(&filter_state, filter->root, argc, argv, NULL);
+
+  if (filter_state.pending && (fret == F_ACCEPT || !(flags & FF_DISCARD_REJECT)))
+    f_rta_cow(&filter_state);
 
   if (filter_state.old_rta) {
     /*
@@ -344,7 +396,7 @@ f_run_args(const struct filter *filter, struct rte **rte, struct linpool *tmp_po
 enum filter_return
 f_eval_rte(const struct f_line *expr, struct rte **rte, struct linpool *tmp_pool, uint argc, const struct f_val *argv, struct f_val *pres)
 {
-  filter_state = (struct filter_state) {
+  struct filter_state filter_state = {
     .stack = &filter_stack,
     .rte = rte,
     .pool = tmp_pool,
@@ -364,7 +416,7 @@ f_eval_rte(const struct f_line *expr, struct rte **rte, struct linpool *tmp_pool
 enum filter_return
 f_eval(const struct f_line *expr, struct linpool *tmp_pool, struct f_val *pres)
 {
-  filter_state = (struct filter_state) {
+  struct filter_state filter_state = {
     .stack = &filter_stack,
     .pool = tmp_pool,
   };

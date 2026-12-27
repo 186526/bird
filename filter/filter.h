@@ -72,6 +72,7 @@ void filters_dump_all(struct dump_request *);
 #define FILTER_UNDEF  ((struct filter *) 2)	/* Used in BGP */
 
 #define FF_SILENT 2			/* Silent filter execution */
+#define FF_DISCARD_REJECT 4		/* Rejected attributes are unobservable */
 
 /* Custom route attributes */
 struct custom_attribute {

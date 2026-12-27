@@ -781,6 +781,8 @@ export_filter_(struct channel *c, rte *rt0, rte **rt_free, linpool *pool, int si
   struct proto *p = c->proto;
   const struct filter *filter = c->out_filter;
   struct proto_stats *stats = &c->stats;
+  /* A rejected route is discarded by a silent caller, so its attributes are unobservable */
+  int flags = silent ? (FF_SILENT | FF_DISCARD_REJECT) : 0;
   rte *rt;
   int v;
 
@@ -806,8 +808,7 @@ export_filter_(struct channel *c, rte *rt0, rte **rt_free, linpool *pool, int si
     }
 
   v = filter && ((filter == FILTER_REJECT) ||
-		 (f_run(filter, &rt, pool,
-			(silent ? FF_SILENT : 0)) > F_ACCEPT));
+		 (f_run(filter, &rt, pool, flags) > F_ACCEPT));
   if (v)
     {
       if (silent)
@@ -1816,7 +1817,7 @@ rt_examine(rtable *t, net_addr *a, struct channel *c, const struct filter *filte
   /* Rest is stripped down export_filter() */
   int v = p->preexport ? p->preexport(c, rt) : 0;
   if (v == RIC_PROCESS)
-    v = (f_run(filter, &rt, rte_update_pool, FF_SILENT) <= F_ACCEPT);
+    v = (f_run(filter, &rt, rte_update_pool, FF_SILENT | FF_DISCARD_REJECT) <= F_ACCEPT);
 
   /* Discard temporary rte */
   if (rt != n->routes)
