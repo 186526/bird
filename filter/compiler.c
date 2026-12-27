@@ -210,7 +210,7 @@ uint32_t
 fc_run(const struct filter *filter, struct filter_state *fs, struct rte *route)
 {
   struct fc_program *program = filter->program;
-  struct f_eval_ctx ctx = { fs, route, program };
+  struct f_eval_ctx ctx = { .state = fs, .route = route, .program = program };
   if (program->compiled)
   {
     program->owner->calls++;

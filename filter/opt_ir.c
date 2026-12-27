@@ -278,10 +278,20 @@ fc_read(struct f_eval_ctx *ctx, uint32_t id)
     const eattr *attr = ea_find(attrs->eattrs, id >> 8);
     if (!attr) return 0;
     uint asn = 0;
-    if ((id & 255) == READ_FIRST) as_path_get_first(attr->u.ptr, &asn);
-    else if ((id & 255) == READ_LAST) as_path_get_last(attr->u.ptr, &asn);
-    else return as_path_getlen(attr->u.ptr);
+    if ((id & 255) == READ_FIRST)
+    {
+      as_path_get_first(attr->u.ptr, &asn);
+      return asn;
+    }
+#ifdef CONFIG_FAST_HELPERS
+    const struct f_path_cache *summary = f_path_summary(&ctx->path, attr->u.ptr);
+    return (id & 255) == READ_LAST ? summary->last : summary->length;
+#else
+    if ((id & 255) == READ_PATH_LEN)
+      return as_path_getlen(attr->u.ptr);
+    as_path_get_last(attr->u.ptr, &asn);
     return asn;
+#endif
   }
   }
 }

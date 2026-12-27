@@ -21,7 +21,12 @@ def configuration(peer, plugin):
 router id 192.0.2.{peer};
 filter compiler "{plugin}";
 filter compiler mode sync;
-filter incoming {{ if net.len = 24 then accept; reject; }}
+filter incoming {{
+  if bgp_path.len != 1 then reject;
+  if bgp_path.last != 6500{other} then reject;
+  if net.len = 24 then accept;
+  reject;
+}}
 filter outgoing {{ if net.len < 26 then accept; reject; }}
 protocol device {{}}
 protocol static originate {{ ipv4; {routes} }}

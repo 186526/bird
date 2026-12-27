@@ -1,7 +1,9 @@
-/* Private to one interpreter invocation. Filter edits replace the immutable
+/* Private to one filter invocation. Filter edits replace the immutable
  * path, so its address also identifies the version used by these lookups. */
 #ifndef BIRD_FILTER_PATH_CACHE_H
 #define BIRD_FILTER_PATH_CACHE_H
+
+#include "nest/attrs.h"
 
 #ifdef CONFIG_FAST_HELPERS
 struct f_path_cache {
@@ -50,7 +52,7 @@ f_path_summary(struct f_path_cache *cache, const adata *path)
 
 /* Keep the segmented input for masks. Only operations that enumerate every
  * ASN (including members of AS sets and confederations) use this array. */
-static const adata *
+static inline const adata *
 f_path_numbers(struct f_path_cache *cache, linpool *pool)
 {
   if (cache->decoded)
