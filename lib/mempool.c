@@ -175,6 +175,18 @@ lp_allocz(linpool *m, uint size)
   return z;
 }
 
+static void
+lp_release_tail(linpool *pool, struct lp_chunk *last)
+{
+  while (last && last->next)
+  {
+    struct lp_chunk *chunk = last->next;
+    last->next = chunk->next;
+    pool->total -= LP_DATA_SIZE;
+    free_page(chunk);
+  }
+}
+
 /**
  * lp_flush - flush a linear memory pool
  * @m: linear memory pool
@@ -192,12 +204,7 @@ lp_flush(linpool *m)
   m->ptr = c ? c->data : NULL;
   m->end = c ? c->data + LP_DATA_SIZE : NULL;
 
-  while (c && c->next)
-  {
-    struct lp_chunk *d = c->next;
-    c->next = d->next;
-    free_page(d);
-  }
+  lp_release_tail(m, c);
 
   while (c = m->first_large)
     {
@@ -244,6 +251,11 @@ lp_restore(linpool *m, lp_state *p)
   m->ptr = p->ptr ?: (c ? c->data : NULL);
   m->end = c ? (c->data + LP_DATA_SIZE) : NULL;
   m->total_large = p->total_large;
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  /* Repeated short-lived evaluations can reuse one spare page. */
+  if (c)
+    lp_release_tail(m, c->next);
+#endif
 
   while ((c = m->first_large) && (c != p->large))
     {

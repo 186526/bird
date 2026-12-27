@@ -29,7 +29,11 @@
 long page_size = 0;
 
 #ifdef HAVE_MMAP
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+#define KEEP_PAGES_MAIN_MAX	64
+#else
 #define KEEP_PAGES_MAIN_MAX	256
+#endif
 #define KEEP_PAGES_MAIN_MIN	8
 #define CLEANUP_PAGES_BULK	256
 

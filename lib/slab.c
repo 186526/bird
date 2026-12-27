@@ -337,10 +337,22 @@ sl_free(void *oo)
 
   if ((h->num_full-- == s->objs_per_slab) && (h->state == slh_full))
     SL_HEAD_CHANGE_STATE(s, h, full, partial);
-  else if (!h->num_full)
+  if (!h->num_full)
     {
       sl_head_rem_node(&s->partial_heads, h);
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+      /* Keep one warm page only while the slab still has active users. */
+      if (!s->full_heads.first && !s->partial_heads.first && s->empty_heads.first)
+      {
+	struct sl_head *spare = s->empty_heads.first;
+	sl_head_rem_node(&s->empty_heads, spare);
+	s->num_empty_heads--;
+	free_page(spare);
+      }
+      if (s->num_empty_heads >= MAX_EMPTY_HEADS || (!s->full_heads.first && !s->partial_heads.first))
+#else
       if (s->num_empty_heads >= MAX_EMPTY_HEADS)
+#endif
       {
 #ifdef POISON
 	memset(h, 0xde, page_size);
