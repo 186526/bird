@@ -13,22 +13,39 @@
 #include <sys/auxv.h>
 #endif
 
+/* Coalesce small fields in the normalized stream before updating SHA-256. */
+struct ir_writer {
+  struct hash_context hash;
+  byte buffer[4096];
+  uint used;
+};
+
 static void
-hash_word(struct hash_context *ctx, uint32_t value)
+flush_words(struct ir_writer *ctx)
 {
-  byte bytes[4];
-  put_u32(bytes, value);
-  sha256_update(ctx, bytes, sizeof(bytes));
+  if (ctx->used)
+    sha256_update(&ctx->hash, ctx->buffer, ctx->used);
+  ctx->used = 0;
+}
+
+static inline void
+hash_word(struct ir_writer *ctx, uint32_t value)
+{
+  if (ctx->used == sizeof(ctx->buffer))
+    flush_words(ctx);
+  put_u32(ctx->buffer + ctx->used, value);
+  ctx->used += 4;
 }
 
 static void
-hash_string(struct hash_context *ctx, const char *value)
+hash_string(struct ir_writer *ctx, const char *value)
 {
-  sha256_update(ctx, (const byte *) value, strlen(value) + 1);
+  flush_words(ctx);
+  sha256_update(&ctx->hash, (const byte *) value, strlen(value) + 1);
 }
 
 static void
-hash_target(struct hash_context *ctx)
+hash_target(struct ir_writer *ctx)
 {
   hash_string(ctx, BIRD_VERSION);
   hash_string(ctx, __VERSION__);
@@ -71,7 +88,7 @@ hash_target(struct hash_context *ctx)
 /* A prefix set may encode a range of accepted lengths at a single node.
  * Walking only exact networks would omit the length mask. */
 static void
-hash_prefix4(struct hash_context *ctx, const struct f_trie_node4 *node)
+hash_prefix4(struct ir_writer *ctx, const struct f_trie_node4 *node)
 {
   hash_word(ctx, node->plen);
   hash_word(ctx, _I(node->addr));
@@ -84,7 +101,7 @@ hash_prefix4(struct hash_context *ctx, const struct f_trie_node4 *node)
 }
 
 static void
-hash_prefix6(struct hash_context *ctx, const struct f_trie_node6 *node)
+hash_prefix6(struct ir_writer *ctx, const struct f_trie_node6 *node)
 {
   hash_word(ctx, node->plen);
   for (uint word = 0; word < 4; word++)
@@ -100,7 +117,7 @@ hash_prefix6(struct hash_context *ctx, const struct f_trie_node6 *node)
 }
 
 static void
-hash_key(struct hash_context *ctx, const struct f_val *key)
+hash_key(struct ir_writer *ctx, const struct f_val *key)
 {
   hash_word(ctx, key->type);
   switch (key->type)
@@ -120,7 +137,7 @@ hash_key(struct hash_context *ctx, const struct f_val *key)
 }
 
 static void
-hash_ranges(struct hash_context *ctx, const struct f_tree *tree)
+hash_ranges(struct ir_writer *ctx, const struct f_tree *tree)
 {
   if (!tree) return;
   hash_ranges(ctx, tree->left);
@@ -130,7 +147,7 @@ hash_ranges(struct hash_context *ctx, const struct f_tree *tree)
 }
 
 static void
-hash_cases(struct hash_context *ctx, const struct f_tree *tree)
+hash_cases(struct ir_writer *ctx, const struct f_tree *tree)
 {
   if (!tree) return;
   hash_cases(ctx, tree->left);
@@ -142,7 +159,7 @@ hash_cases(struct hash_context *ctx, const struct f_tree *tree)
 }
 
 static void
-hash_mask(struct hash_context *ctx, const struct f_path_mask *mask)
+hash_mask(struct ir_writer *ctx, const struct f_path_mask *mask)
 {
   hash_word(ctx, mask->len);
   for (uint part = 0; part < mask->len; part++)
@@ -167,7 +184,7 @@ hash_mask(struct hash_context *ctx, const struct f_path_mask *mask)
 }
 
 static void
-hash_match(struct hash_context *ctx, const struct f_val *constant)
+hash_match(struct ir_writer *ctx, const struct f_val *constant)
 {
   if (constant->type == T_SET)
   {
@@ -199,8 +216,8 @@ void
 fc_digest(const struct fc_program *program, const char *version, const char *opts, char hex[65])
 {
   const struct f_opt_ir *ir = &program->ir;
-  struct hash_context ctx;
-  sha256_init(&ctx);
+  struct ir_writer ctx = { .used = 0 };
+  sha256_init(&ctx.hash);
   hash_word(&ctx, BIRD_FC_ABI_VERSION);
   hash_word(&ctx, sizeof(struct bird_fc_host_api));
   hash_target(&ctx);
@@ -241,7 +258,8 @@ fc_digest(const struct fc_program *program, const char *version, const char *opt
     hash_word(&ctx, op->imm);
   }
 
-  const byte *digest = sha256_final(&ctx);
+  flush_words(&ctx);
+  const byte *digest = sha256_final(&ctx.hash);
   const char digits[] = "0123456789abcdef";
   for (uint pos = 0; pos < SHA256_SIZE; pos++)
   {
