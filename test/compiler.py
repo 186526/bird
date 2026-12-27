@@ -20,8 +20,8 @@ router id 192.0.2.1;
 filter compiler "{plugin}";
 filter compiler mode {mode};
 ipv4 table raw;
-filter test_one {{ if net.len = 24 then accept; reject; }}
-filter test_step {{ if net.len = 25 then reject; preference = 50; accept; }}
+filter test_one {{ if net.len < 23 then reject; if net.len = 24 then accept; reject; }}
+filter test_step {{ if net.len < 23 then reject; if net.len = 25 then reject; preference = 50; accept; }}
 protocol device {{}}
 protocol static source1 {{ ipv4 {{ table raw; }}; {routes} }}
 protocol pipe p1 {{ table master4; peer table raw; import filter test_one; export none; }}
@@ -174,6 +174,7 @@ def exercise(root, tmp, plugin, mode, reloads):
         if plugin != "missing":
             counters = re.search(r"Filter calls: (\d+), batches (\d+), fallbacks (\d+)", memory)
             check(counters and all(map(int, counters.groups())), memory)
+            check(int(counters.group(3)) == 68, memory)
         for _ in range(reloads):
             response = command("configure")
             check("Reconfigured" in response, response)

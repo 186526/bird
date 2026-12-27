@@ -173,43 +173,71 @@ verdict(const struct f_line *line)
   return line->items[0].i_FI_DIE.fret;
 }
 
+/* A successful guard terminates the filter. Only its false edge reaches
+ * subsequent expressions, so reads from earlier guards dominate all uses. */
 static int
-lower(struct builder *b, struct fc_program *program)
+lower_guard(struct builder *builder, const struct f_line_item *item)
+{
+  if (builder->top != 1 || builder->stack[0].type != T_BOOL)
+    return 0;
+
+  uint yes = F_ACCEPT, no = F_REJECT;
+  if (item->fi_code == FI_CONDITION)
+  {
+    const struct f_line *otherwise = item->i_FI_CONDITION.fl3;
+    yes = verdict(item->i_FI_CONDITION.fl2);
+    no = verdict(otherwise);
+    if (!yes || (!no && otherwise && otherwise->len))
+      return 0;
+  }
+
+  uint branch = builder->count++;
+  uint condition = builder->stack[--builder->top].index;
+  builder->code[branch] = (struct bird_fc_insn) { FC_BRANCH, condition, branch+2, branch+1 };
+  builder->code[builder->count++] = (struct bird_fc_insn) { .op = FC_RETURN, .imm = yes };
+  if (no)
+    builder->code[builder->count++] = (struct bird_fc_insn) { .op = FC_RETURN, .imm = no };
+  return 1;
+}
+
+static int
+lower(struct builder *builder, struct fc_program *program)
 {
   const struct f_line *line = program->root;
-  for (uint pos = 0; pos < line->len && b->count + 3 <= BIRD_FC_SLOTS; pos++)
+  uint checkpoint = 0;
+  const struct f_trie *prefixes = NULL;
+  for (uint pos = 0; pos < line->len && builder->count + 3 <= BIRD_FC_SLOTS; pos++)
   {
     const struct f_line_item *item = line->items + pos;
-    if (item->fi_code == FI_DIE && !b->top)
+    if (item->fi_code == FI_DIE && !builder->top)
     {
-      b->code[b->count++] = (struct bird_fc_insn) { .op = FC_RETURN, .imm = item->i_FI_DIE.fret };
+      builder->code[builder->count++] = (struct bird_fc_insn) {
+        .op = FC_RETURN, .imm = item->i_FI_DIE.fret
+      };
       return 1;
     }
     if (item->fi_code != FI_CONDITION && item->fi_code != FI_RETURN)
     {
-      if (!expression(b, line, &pos, 0)) return 0;
+      if (!expression(builder, line, &pos, 0)) break;
       continue;
     }
-    if (b->top != 1 || b->stack[0].type != T_BOOL) return 0;
-    uint yes = F_ACCEPT, no = F_REJECT;
-    if (item->fi_code == FI_CONDITION)
-    {
-      yes = verdict(item->i_FI_CONDITION.fl2);
-      no = verdict(item->i_FI_CONDITION.fl3);
-      const struct f_line *otherwise = item->i_FI_CONDITION.fl3;
-      if (!yes || (!no && otherwise && otherwise->len)) return 0;
-      if (!no && pos + 1 < line->len && line->items[pos+1].fi_code == FI_DIE)
-        no = line->items[pos+1].i_FI_DIE.fret;
-    }
-    uint branch = b->count++;
-    b->code[branch] = (struct bird_fc_insn) { FC_BRANCH, b->stack[0].index, branch+2, branch+1 };
-    b->code[b->count++] = (struct bird_fc_insn) { .op = FC_RETURN, .imm = yes };
+
+    uint start = builder->count;
+    if (!lower_guard(builder, item)) break;
+    if (builder->count == start + 3) return 1;
+    checkpoint = builder->count;
+    prefixes = builder->prefixes;
     program->resume_pc = pos + 1;
-    program->pure = !!no;
-    b->code[b->count++] = (struct bird_fc_insn) { .op = no ? FC_RETURN : FC_STEP, .imm = no ? no : pos+1 };
-    return 1;
   }
-  return 0;
+
+  /* Discard an incomplete expression and resume with an empty value stack.
+   * The interpreter executes the remaining statements exactly once. */
+  if (!checkpoint) return 0;
+  builder->prefixes = prefixes;
+  builder->count = checkpoint;
+  builder->code[builder->count++] = (struct bird_fc_insn) { .op = FC_STEP, .imm = program->resume_pc };
+  program->pure = 0;
+  return 1;
 }
 
 struct fc_program *
