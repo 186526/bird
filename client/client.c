@@ -149,6 +149,7 @@ static inline void
 submit_init_command(char *cmd_raw)
 {
   char *cmd = cmd_expand(cmd_raw);
+  free(cmd_raw);
 
   if (!cmd)
   {
