@@ -23,6 +23,7 @@ struct fc_config {
   int profile;
   uint64_t bytecode;
   u64 native, ir;
+  struct fc_metadata metadata;
   struct filter *pending;
   timer *retry;
   btime queue_deadline;
@@ -272,7 +273,7 @@ fc_commit(struct config *cfg)
 #endif
   for (struct filter *f = cfg->filter_roots; f; f = f->next_root)
   {
-    f->program = fc_lower(cfg, f);
+    f->program = fc_lower(cfg, f, &state->metadata);
     if (!f->program) { state->skipped++; continue; }
     f->program->owner = state;
   }
@@ -355,6 +356,8 @@ fc_show(struct cli *c)
 {
   struct fc_config *state = config->compiler;
   if (!state) return;
+  cli_printf(c, -1018, "Filter IR metadata: %u bytes, peak %u, budget %u, declined %u",
+             state->metadata.bytes, state->metadata.peak, FC_METADATA_LIMIT, state->metadata.declined);
   if (state->profile)
     cli_printf(c, -1018, "Filter instructions: native %lu, optimized IR %lu, bytecode %lu",
                state->native, state->ir, (u64) state->bytecode);

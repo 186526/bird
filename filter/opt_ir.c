@@ -501,7 +501,7 @@ lower(struct builder *builder, struct fc_program *program)
 }
 
 struct fc_program *
-fc_lower(struct config *cfg, struct filter *filter)
+fc_lower(struct config *cfg, struct filter *filter, struct fc_metadata *metadata)
 {
   if (filter->root->args || filter->root->vars)
     return NULL;
@@ -520,6 +520,18 @@ fc_lower(struct config *cfg, struct filter *filter)
 #endif
   }
 
+  /* Account for the entire program before allocating from the linear pool.
+   * Partial programs cannot be reclaimed until the configuration is freed. */
+  uint bytes = sizeof(result) + b.count * sizeof(*b.code) +
+    b.match_count * sizeof(*b.matches) + b.case_count * sizeof(*b.cases) +
+    b.edit_count * sizeof(*b.edits);
+  if (bytes > FC_METADATA_LIMIT - metadata->bytes)
+  {
+    metadata->declined++;
+    return NULL;
+  }
+  metadata->bytes += bytes;
+  metadata->peak = metadata->bytes;
   struct fc_program *program = lp_alloc(cfg->mem, sizeof(*program));
   struct bird_fc_insn *code = lp_alloc(cfg->mem, b.count * sizeof(*code));
   memcpy(code, b.code, b.count * sizeof(*code));

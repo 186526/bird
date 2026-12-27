@@ -39,7 +39,11 @@ struct fc_program {
 enum fc_iterator_read { FC_NEXT_PATH = 115, FC_NEXT_PAIR, FC_ITER_VALUE };
 uint32_t fc_lower_loop(const struct f_line *, struct bird_fc_insn *);
 
-struct fc_program *fc_lower(struct config *, struct filter *);
+struct fc_metadata {
+  uint32_t bytes, peak, declined;
+};
+#define FC_METADATA_LIMIT (16u << 20)
+struct fc_program *fc_lower(struct config *, struct filter *, struct fc_metadata *);
 void fc_digest(const struct fc_program *, const char *version, const char *opts, char hex[65]);
 uint32_t fc_interpret(struct f_eval_ctx *);
 uint32_t fc_read(struct f_eval_ctx *, uint32_t);

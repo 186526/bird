@@ -309,6 +309,8 @@ def saturation(root, tmp):
             memory = command("show memory")
             if "loaded 80," in memory:
                 check("misses 80, failed 0" in memory, memory)
+                usage = re.search(r"Filter IR metadata: (\d+) bytes, peak (\d+), budget (\d+), declined 0", memory)
+                check(usage and 0 < int(usage[1]) <= int(usage[2]) <= int(usage[3]), memory)
                 return
             time.sleep(.02)
         raise RuntimeError(memory)
