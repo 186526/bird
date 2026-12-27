@@ -57,6 +57,9 @@
 #include "lib/string.h"
 
 #include <stddef.h>
+#if defined(CONFIG_MEMORY_OPTIMIZATIONS) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 const adata null_adata;		/* adata of length 0 */
 
@@ -1444,6 +1447,18 @@ rta_rehash(uint size)
 	rta_insert(r);
       }
   mb_free(oht);
+#if defined(CONFIG_MEMORY_OPTIMIZATIONS) && defined(__GLIBC__)
+  /* A large withdrawal releases variable-length eattrs into the libc heap.
+   * Trim once per growth cycle, never on individual route withdrawals. */
+  static int large_cache;
+  if (size >= 4096)
+    large_cache = 1;
+  if (large_cache && size <= 256)
+  {
+    large_cache = 0;
+    malloc_trim(0);
+  }
+#endif
 }
 
 /**
