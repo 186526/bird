@@ -3219,7 +3219,7 @@ do_feed_channel(struct channel *c, net *n, rte *e, uint verdict)
 /* Only BGP's plain IP queues leave the input FIB untouched during the
  * ordered commit below. Pipe, for example, can feed another table inline. */
 struct reload_batch {
-  rte *routes[8];
+  rte *routes[CONFIG_FILTER_BATCH_WIDTH];
   uint count;
 };
 

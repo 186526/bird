@@ -298,6 +298,12 @@ AS_IF([test "$enable_filter_compiler" = no], [
   enable_filter_batch=no
 ])
 AS_IF([test "$enable_bgp_optimizations" = no], [enable_bgp_reordering=no])
+AC_ARG_WITH([filter-batch-width], AS_HELP_STRING([--with-filter-batch-width=8|16],
+  [routes per interleaved filter batch (default 8)]), [], [with_filter_batch_width=8])
+AS_CASE([$with_filter_batch_width], [8|16], [],
+  [AC_MSG_ERROR([Filter batch width must be 8 or 16])])
+AC_DEFINE_UNQUOTED([CONFIG_FILTER_BATCH_WIDTH], [$with_filter_batch_width], [Routes per filter batch])
+AC_MSG_NOTICE([filter batch width: $with_filter_batch_width])
 AS_IF([test "$enable_aux_workers" = yes && test "$enable_pthreads" != yes],
   [AC_MSG_ERROR([Auxiliary workers require pthreads. Use --disable-aux-workers.])])
 AS_IF([test "$enable_filter_compiler" = yes], [

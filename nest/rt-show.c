@@ -426,7 +426,7 @@ rt_show_cont(struct cli *c)
   else
   {
     /* fib-based walk */
-    rte *batch[8];
+    rte *batch[CONFIG_FILTER_BATCH_WIDTH];
     uint used = 0;
     FIB_ITERATE_START(fib, it, net, n)
     {
@@ -438,8 +438,8 @@ rt_show_cont(struct cli *c)
       }
       if (!n->routes || ((d->addr_mode == RSD_ADDR_IN) && !net_in_netX(n->n.addr, d->addr)))
 	d->examined++;
-      else if (!d->export_mode && !n->routes->next && d->filter &&
-	       d->filter != FILTER_REJECT && d->filter->program && rte_is_valid(n->routes))
+      else if (!d->export_mode && !n->routes->next && fc_can_batch(d->filter) &&
+	       rte_is_valid(n->routes))
       {
 	batch[used++] = n->routes;
 	if (used == ARRAY_SIZE(batch) || used >= d->remaining || d->examined + used >= 4096)

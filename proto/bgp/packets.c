@@ -1745,9 +1745,9 @@ bgp_batch_ip(struct bgp_parse_state *s, byte *pos, uint len, rta *attrs)
       !fc_can_batch(channel->in_filter))
     return 0;
 
-  struct { net network; net_addr_union address; } nodes[8];
-  rte *routes[8];
-  uint count = 0, used = 0, results[8];
+  struct { net network; net_addr_union address; } nodes[CONFIG_FILTER_BATCH_WIDTH];
+  rte *routes[CONFIG_FILTER_BATCH_WIDTH];
+  uint count = 0, used = 0, results[CONFIG_FILTER_BATCH_WIDTH];
   int v4 = channel->net_type == NET_IP4;
   while (used < len && count < ARRAY_SIZE(nodes))
   {
