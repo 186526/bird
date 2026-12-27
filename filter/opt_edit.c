@@ -50,14 +50,24 @@ parse_list(const struct f_line_item *items, uint available, struct fc_edit *edit
   edit->target = items + 4;
   switch (edit->operation)
   {
+  case FI_ECLIST_DELETE_SET:
+  case FI_ECLIST_FILTER_SET:
+    return type == T_ECLIST && edit->operand->type == T_SET && eclist_set_type(edit->operand->val.t);
+  case FI_LCLIST_DELETE_SET:
+  case FI_LCLIST_FILTER_SET:
+    return type == T_LCLIST && edit->operand->type == T_SET && lclist_set_type(edit->operand->val.t);
+  case FI_CLIST_FILTER_SET:
   case FI_CLIST_DELETE_SET:
     return type == T_CLIST && edit->operand->type == T_SET &&
       (!edit->operand->val.t || edit->operand->val.t->from.type != T_IP) &&
       clist_set_type(edit->operand->val.t, &(struct f_val) {});
+  case FI_CLIST_DELETE_PAIR:
   case FI_CLIST_ADD_PAIR:
     return type == T_CLIST && edit->operand->type == T_PAIR;
+  case FI_LCLIST_DELETE_LC:
   case FI_LCLIST_ADD_LC:
     return type == T_LCLIST && edit->operand->type == T_LC;
+  case FI_ECLIST_DELETE_EC:
   case FI_ECLIST_ADD_EC:
     return type == T_ECLIST && edit->operand->type == T_EC;
   case FI_PATH_PREPEND:
@@ -115,34 +125,146 @@ large_community(struct f_eval_ctx *ctx, const struct fc_edit *edit)
   return (lcomm) { edit->asn, edit->data1, last };
 }
 
+#ifdef CONFIG_FAST_HELPERS
+/* Only the current version can be mutable. A different attribute may still
+ * reference the previous allocation through the pending EA list. */
+static adata *
+scratch_list(struct f_eval_ctx *ctx, const adata *original, uint extra)
+{
+  uint required = original->length + extra;
+  if (original == ctx->scratch.data && required <= ctx->scratch.capacity)
+    return ctx->scratch.data;
+
+  uint capacity = required + MAX(16u, required / 2);
+  adata *list = lp_alloc_adata(fc_edit_pool(ctx), capacity);
+  list->length = original->length;
+  memcpy(list->data, original->data, original->length);
+  ctx->scratch.data = list;
+  ctx->scratch.capacity = capacity;
+  return list;
+}
+
+static const adata *
+append_community(struct f_eval_ctx *ctx, const adata *original, const struct fc_edit *edit)
+{
+  uint words[3], bytes;
+  if (edit->operation == FI_CLIST_ADD_PAIR)
+  {
+    words[0] = edit->operand->val.i;
+    if (int_set_contains(original, words[0])) return original;
+    bytes = sizeof(u32);
+  }
+  else if (edit->operation == FI_ECLIST_ADD_EC)
+  {
+    u64 value = edit->operand->val.ec;
+    if (ec_set_contains(original, value)) return original;
+    ec_put(words, 0, value);
+    bytes = ECOMM_LENGTH;
+  }
+  else
+  {
+    lcomm value = large_community(ctx, edit);
+    if (lc_set_contains(original, value)) return original;
+    lc_put(words, value);
+    bytes = LCOMM_LENGTH;
+  }
+  adata *list = scratch_list(ctx, original, bytes);
+  memcpy(list->data + list->length, words, bytes);
+  list->length += bytes;
+  return list;
+}
+
+static const adata *
+compact_communities(struct f_eval_ctx *ctx, const adata *original, const struct fc_edit *edit)
+{
+  const struct f_val *operand = edit->operand;
+  int keep = edit->operation == FI_CLIST_FILTER_SET || edit->operation == FI_LCLIST_FILTER_SET ||
+    edit->operation == FI_ECLIST_FILTER_SET;
+  enum f_type type = edit->target->i_FI_EA_SET.da.f_type;
+  struct f_val value = { .type = type == T_CLIST ? T_PAIR : type == T_LCLIST ? T_LC : T_EC };
+  if (type == T_CLIST && operand->type == T_SET)
+    clist_set_type(operand->val.t, &value);
+
+  const u32 *words = int_set_get_data(original);
+  uint width = type == T_CLIST ? 1 : type == T_LCLIST ? 3 : 2;
+  uint length = int_set_get_size(original), written = 0;
+  adata *list = NULL;
+  for (uint pos = 0; pos < length; pos += width)
+  {
+    if (type == T_CLIST) value.val.i = words[pos];
+    if (type == T_ECLIST) value.val.ec = ec_get(words, pos);
+    if (type == T_LCLIST) value.val.lc = lc_get(words, pos);
+    int match = operand->type == T_SET ? !!find_tree(operand->val.t, &value) : val_same(&value, operand);
+    if (match != keep)
+    {
+      if (!list) list = scratch_list(ctx, original, 0);
+      continue;
+    }
+    if (list)
+      memcpy(int_set_get_data(list) + written, words + pos, width * sizeof(u32));
+    written += width;
+  }
+  if (!list) return original;
+  list->length = written * sizeof(u32);
+  return list;
+}
+#else
+static const adata *
+edit_community(struct f_eval_ctx *ctx, const adata *original, const struct fc_edit *edit)
+{
+  linpool *pool = fc_edit_pool(ctx);
+  const struct f_val *operand = edit->operand;
+  switch (edit->operation)
+  {
+  case FI_CLIST_FILTER_SET:
+  case FI_CLIST_DELETE_SET:
+    return original->length ? clist_filter(pool, original, operand, edit->operation == FI_CLIST_FILTER_SET) : original;
+  case FI_ECLIST_FILTER_SET:
+  case FI_ECLIST_DELETE_SET:
+    return original->length ? eclist_filter(pool, original, operand, edit->operation == FI_ECLIST_FILTER_SET) : original;
+  case FI_LCLIST_FILTER_SET:
+  case FI_LCLIST_DELETE_SET:
+    return original->length ? lclist_filter(pool, original, operand, edit->operation == FI_LCLIST_FILTER_SET) : original;
+  case FI_CLIST_DELETE_PAIR:
+    return int_set_del(pool, original, operand->val.i);
+  case FI_LCLIST_DELETE_LC:
+    return lc_set_del(pool, original, operand->val.lc);
+  case FI_ECLIST_DELETE_EC:
+    return ec_set_del(pool, original, operand->val.ec);
+  case FI_CLIST_ADD_PAIR:
+    return int_set_add(pool, original, operand->val.i);
+  case FI_LCLIST_ADD_LC:
+    return lc_set_add(pool, original, large_community(ctx, edit));
+  case FI_ECLIST_ADD_EC:
+    return ec_set_add(pool, original, operand->val.ec);
+  default:
+    bug("Unknown compiled attribute edit");
+  }
+}
+#endif
+
 void
 fc_apply_edit(struct f_eval_ctx *ctx, const struct fc_edit *edit)
 {
   if (edit->operation == FI_EA_SET)
     return fc_store_edit(ctx, edit->target, edit->operand->val.i);
 
-  linpool *pool = fc_edit_pool(ctx);
   const adata *original = read_data(ctx, edit->target->i_FI_EA_SET.da.ea_code);
   const adata *result;
-  switch (edit->operation)
-  {
-  case FI_CLIST_DELETE_SET:
-    result = original->length ? clist_filter(pool, original, edit->operand, 0) : original;
-    break;
-  case FI_CLIST_ADD_PAIR:
-    result = int_set_add(pool, original, edit->operand->val.i);
-    break;
-  case FI_LCLIST_ADD_LC:
-    result = lc_set_add(pool, original, large_community(ctx, edit));
-    break;
-  case FI_ECLIST_ADD_EC:
-    result = ec_set_add(pool, original, edit->operand->val.ec);
-    break;
-  case FI_PATH_PREPEND:
-    result = as_path_prepend(pool, original, edit->operand->val.i);
-    break;
-  default:
-    bug("Unknown compiled attribute edit");
-  }
+  if (edit->operation == FI_PATH_PREPEND)
+    result = as_path_prepend(fc_edit_pool(ctx), original, edit->operand->val.i);
+#ifdef CONFIG_FAST_HELPERS
+  else if (edit->operation == FI_CLIST_ADD_PAIR || edit->operation == FI_ECLIST_ADD_EC ||
+           edit->operation == FI_LCLIST_ADD_LC)
+    result = append_community(ctx, original, edit);
+  else
+    result = compact_communities(ctx, original, edit);
+
+  /* A private list already has a fresh pending EA pointing to it. */
+  if (result == original && original == ctx->scratch.data) return;
+#else
+  else
+    result = edit_community(ctx, original, edit);
+#endif
   fc_store_edit(ctx, edit->target, (uintptr_t) result);
 }

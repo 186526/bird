@@ -13,6 +13,7 @@ struct f_eval_ctx {
   uint iterator_pos, iterator_value;
 #ifdef CONFIG_FAST_HELPERS
   struct f_path_cache path;
+  struct { adata *data; uint capacity; } scratch;
 #endif
 };
 

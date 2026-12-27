@@ -42,6 +42,46 @@ filter guarded {
   if bgp_path.len = 0 || edit_route() then accept;
   reject;
 }
+function edit_pairs() -> bool {
+  bgp_community.add((65101, 10));
+  bgp_community.add((65101, 20));
+  bgp_community.add((65101, 10));
+  bgp_community.add((65101, 30));
+  bgp_community.delete((65101, 20));
+  bgp_community.filter([(65101, *)]);
+  bgp_community.add((65101, 20));
+  bgp_community.delete([(65101, 30)]);
+  return bgp_community.len = 2;
+}
+function edit_large() -> bool {
+  bgp_large_community.add((65102, 2, 9));
+  bgp_large_community.add((65102, 2, 1));
+  bgp_large_community.add((65102, 2, 9));
+  bgp_large_community.delete((65102, 2, 1));
+  bgp_large_community.add((65102, 2, 2));
+  bgp_large_community.add((65102, 3, 1));
+  bgp_large_community.filter([(65102, 2, *)]);
+  bgp_large_community.delete([(65102, 2, 9)]);
+  return bgp_large_community.len = 1;
+}
+function edit_extended() -> bool {
+  bgp_ext_community.add((rt, 65103, 1));
+  bgp_ext_community.add((rt, 65103, 2));
+  bgp_ext_community.add((rt, 65103, 1));
+  bgp_ext_community.delete((rt, 65103, 1));
+  bgp_ext_community.add((rt, 65103, 3));
+  bgp_ext_community.add((ro, 65103, 3));
+  bgp_ext_community.filter([(rt, 65103, *)]);
+  bgp_ext_community.delete([(rt, 65103, 2)]);
+  bgp_community.add((65101, 40));
+  return bgp_ext_community.len = 1;
+}
+filter consecutive {
+  if !edit_pairs() then reject;
+  if !edit_large() then reject;
+  if !edit_extended() then reject;
+  accept;
+}
 """
 
 
@@ -76,10 +116,16 @@ def exercise(build, tmp, plugin, mode):
         check(all("(77)" in route for route in resumed.values()), resumed)
         guarded = query(command, "guarded")
         check("65100" not in guarded["2"] and "65100" in guarded["1"], guarded)
+        for route in query(command, "consecutive").values():
+            check("(65101,10) (65101,20) (65101,40)" in route, route)
+            check("(65102, 2, 2)" in route and "(rt, 65103, 3)" in route, route)
+            check("(65000,99)" not in route and "(65535,666)" not in route, route)
         original = command("show route all")
-        check("65100" not in original and "(65000,99)" in original, original)
+        check("(65000,99)" in original and "(65535,666)" in original, original)
+        for marker in ("(6510", "(rt, 65103,", "(rt, 65100,", "65100 65100"):
+            check(marker not in original, original)
         memory = command("show memory")
-        compiled = 0 if mode == "off" else 3
+        compiled = 0 if mode == "off" else 4
         check(f"loaded {compiled}," in memory and "interpreted 0" in memory, memory)
         check("fallbacks 2," in memory, memory)
         config.write_text(settings + CONFIG.replace("bgp_med = 50", "bgp_med = 60"))
@@ -88,7 +134,7 @@ def exercise(build, tmp, plugin, mode):
         verify(query(command, "edited"), 60)
         if plugin == "llvm-aot":
             memory = command("show memory")
-            check("hits 0," in memory and "misses 3," in memory, memory)
+            check("hits 1," in memory and "misses 3," in memory, memory)
     finally:
         stop(proc)
     print(f"{plugin} {mode} attribute edits passed")
