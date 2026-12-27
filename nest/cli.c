@@ -292,7 +292,11 @@ cli_event(void *data)
     {
       err = cli_get_command(c);
       if (!err)
-	return;
+      {
+        if (c->rx_closed)
+          cli_free(c);
+        return;
+      }
       if (err < 0)
 	cli_printf(c, 9000, "Command too long");
       else

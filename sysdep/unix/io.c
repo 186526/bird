@@ -1766,7 +1766,11 @@ sk_open_unix(sock *s, const char *name)
   if (bind(fd, (struct sockaddr *) &sa, SUN_LEN(&sa)) < 0)
     return -1;
 
+#ifdef CONFIG_CLI_SCHEDULING
+  if (listen(fd, 1024) < 0)
+#else
   if (listen(fd, 8) < 0)
+#endif
     return -1;
 
   s->fd = fd;
@@ -1922,6 +1926,10 @@ sk_maybe_write(sock *s)
 	return 0;
       }
       s->ttx += e;
+#ifdef CONFIG_CLI_SCHEDULING
+      if (e && s->tx_progress && (s->ttx != s->tpos))
+        s->tx_progress(s);
+#endif
     }
     reset_tx_buffer(s);
     return 1;
@@ -2121,7 +2129,14 @@ sk_read_noflush(sock *s, int revents)
     return sk_passive_connected(s, SK_TCP);
 
   case SK_UNIX_PASSIVE:
+#ifdef CONFIG_CLI_SCHEDULING
+    for (uint accepted = 0; accepted < 64; accepted++)
+      if (!sk_passive_connected(s, SK_UNIX))
+        break;
+    return 0;
+#else
     return sk_passive_connected(s, SK_UNIX);
+#endif
 
   case SK_TCP:
   case SK_UNIX:
@@ -2138,6 +2153,10 @@ sk_read_noflush(sock *s, int revents)
 	  s->err_hook(s, 0);
 	}
       }
+#ifdef CONFIG_CLI_SCHEDULING
+      else if (!c && s->rx_eof)
+        s->rx_eof(s);
+#endif
       else if (!c)
 	s->err_hook(s, 0);
       else

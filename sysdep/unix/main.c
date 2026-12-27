@@ -444,6 +444,32 @@ static struct cli_listener {
 
 static TLIST_LIST(cli_listener) cli_listeners;
 
+static int cli_rx(sock *s, uint size);
+
+#ifdef CONFIG_CLI_SCHEDULING
+static void
+cli_write_timeout(timer *timeout)
+{
+  cli_free(timeout->data);
+}
+
+static void
+cli_progress(sock *s)
+{
+  cli *session = s->data;
+  tm_start(session->write_timer, 10 S_);
+}
+
+static void
+cli_eof(sock *s)
+{
+  cli *session = s->data;
+  session->rx_closed = 1;
+  s->rx_hook = NULL;
+  cli_kick(session);
+}
+#endif
+
 static void
 cli_write(cli *c)
 {
@@ -457,7 +483,12 @@ cli_write(cli *c)
       s->tbuf = o->outpos;
       o->outpos = o->wpos;
 
-      if (sk_send(s, len) <= 0)
+      int status = sk_send(s, len);
+#ifdef CONFIG_CLI_SCHEDULING
+      if (!status)
+        cli_progress(s);
+#endif
+      if (status <= 0)
 	return;
 
       c->tx_pos = o->next;
@@ -480,6 +511,10 @@ cli_write_trigger(cli *c)
 static void
 cli_tx(sock *s)
 {
+#ifdef CONFIG_CLI_SCHEDULING
+  cli *session = s->data;
+  tm_stop(session->write_timer);
+#endif
   cli_write(s->data);
 }
 
@@ -491,6 +526,9 @@ cli_get_command(cli *c)
   byte *tend = s->rpos;
   byte *d = c->rx_pos;
   byte *dend = c->rx_buf + CLI_RX_BUF_SIZE - 2;
+
+  if (!c->rx_closed)
+    s->rx_hook = cli_rx;
 
   while (t < tend)
     {
@@ -511,6 +549,8 @@ cli_get_command(cli *c)
 	}
       else if (d < dend)
 	*d++ = *t++;
+      else
+        t++;
     }
 
   s->rpos = s->rbuf;
@@ -521,6 +561,8 @@ cli_get_command(cli *c)
 static int
 cli_rx(sock *s, uint size UNUSED)
 {
+  if (s->rpos == s->rbuf + s->rbsize)
+    s->rx_hook = NULL;
   cli_kick(s->data);
   return 0;
 }
@@ -559,6 +601,11 @@ cli_connect(sock *s, uint size UNUSED)
   s->data = c = cli_new(s, ((struct cli_listener *) s->data)->config);
   s->pool = c->pool;		/* We need to have all the socket buffers allocated in the cli pool */
   s->fast_rx = 1;
+#ifdef CONFIG_CLI_SCHEDULING
+  c->write_timer = tm_new_init(c->pool, cli_write_timeout, c, 0, 0);
+  s->tx_progress = cli_progress;
+  s->rx_eof = cli_eof;
+#endif
   c->rx_pos = c->rx_buf;
   rmove(s, c->pool);
   return 1;

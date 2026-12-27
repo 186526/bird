@@ -87,6 +87,10 @@ typedef struct birdsock {
   byte *ttx;				/* Internal */
   uint tbsize;
   void (*tx_hook)(struct birdsock *);
+#ifdef CONFIG_CLI_SCHEDULING
+  void (*tx_progress)(struct birdsock *);
+  void (*rx_eof)(struct birdsock *);
+#endif
 
   void (*err_hook)(struct birdsock *, int); /* errno or zero if EOF */
 

@@ -33,6 +33,8 @@ typedef struct cli {
   pool *pool;
   void *priv;				/* Private to sysdep layer */
   byte *rx_buf, *rx_pos;		/* sysdep */
+  struct timer *write_timer;
+  byte rx_closed;
   struct cli_out *tx_buf, *tx_pos, *tx_write;
   event *event;
   void (*cont)(struct cli *c);
