@@ -3,6 +3,7 @@
 #include "nest/bird.h"
 #include "nest/route.h"
 #include "nest/attrs.h"
+#include "nest/roa-index.h"
 #include "lib/poptrie.h"
 #include "lib/unaligned.h"
 #include "filter/f-inst.h"
@@ -14,7 +15,7 @@
 enum read_kind {
   READ_LENGTH = 100, READ_PREFIX, READ_FIRST, READ_LAST, READ_PATH_LEN,
   READ_CLIST_LEN, READ_ECLIST_LEN, READ_LCLIST_LEN, READ_FIRST_SET, READ_LAST_SET,
-  READ_DEFINED, READ_CASE, APPLY_EDIT, READ_MATCH = 128
+  READ_DEFINED, READ_CASE, APPLY_EDIT, READ_ROA, READ_MATCH = 128
 };
 struct value_slot { uint index; enum f_type type; };
 /* Each bit identifies one conditional branch whose target is still unknown.
@@ -32,6 +33,8 @@ struct builder {
   uint case_count;
   struct fc_edit edits[BIRD_FC_SLOTS];
   uint edit_count;
+  struct fc_roa checks[BIRD_FC_SLOTS];
+  uint check_count;
 };
 
 static uint
@@ -200,6 +203,17 @@ route_read(struct builder *builder, const struct f_line *line, uint *pos)
   if (id == SA_NET && *pos + 1 < line->len)
   {
     item = &line->items[++*pos];
+    if (item->fi_code == FI_CONSTANT && item->i_FI_CONSTANT.val.type == T_INT &&
+        *pos + 1 < line->len && item[1].fi_code == FI_ROA_CHECK_EXPLICIT)
+    {
+      const struct rtable_config *table = item[1].i_FI_ROA_CHECK_EXPLICIT.rtc;
+      if ((table->addr_type != NET_ROA4 && table->addr_type != NET_ROA6) ||
+          builder->check_count == BIRD_FC_SLOTS) return 0;
+      id = READ_ROA | (builder->check_count << 8);
+      builder->checks[builder->check_count++] = (struct fc_roa) { table, item->i_FI_CONSTANT.val.val.i };
+      (*pos)++;
+      return push(builder, (struct bird_fc_insn) { .op = FC_READ, .imm = id }, T_ENUM_ROA);
+    }
     if (item->fi_code == FI_CONSTANT && item->i_FI_CONSTANT.val.type == T_PREFIX_SET &&
         *pos + 1 < line->len)
       return match_read(builder, READ_PREFIX, &item->i_FI_CONSTANT.val, line->items[++*pos].fi_code);
@@ -487,6 +501,7 @@ lower(struct builder *builder, struct fc_program *program)
     program->match_count = builder->match_count;
     program->case_count = builder->case_count;
     program->edit_count = builder->edit_count;
+    program->check_count = builder->check_count;
     program->resume_pc = pos + 1;
   }
 
@@ -496,6 +511,7 @@ lower(struct builder *builder, struct fc_program *program)
   builder->match_count = program->match_count;
   builder->case_count = program->case_count;
   builder->edit_count = program->edit_count;
+  builder->check_count = program->check_count;
   builder->count = checkpoint;
   builder->code[builder->count++] = (struct bird_fc_insn) { .op = FC_STEP, .imm = program->resume_pc };
   program->pure = 0;
@@ -556,7 +572,7 @@ fc_lower(struct config *cfg, struct filter *filter, struct fc_metadata *metadata
    * Partial programs cannot be reclaimed until the configuration is freed. */
   uint bytes = sizeof(result) + b.count * sizeof(*b.code) +
     b.match_count * sizeof(*b.matches) + b.case_count * sizeof(*b.cases) +
-    b.edit_count * sizeof(*b.edits);
+    b.edit_count * sizeof(*b.edits) + b.check_count * sizeof(*b.checks);
   if (bytes > FC_METADATA_LIMIT - metadata->bytes)
   {
     metadata->declined++;
@@ -570,6 +586,12 @@ fc_lower(struct config *cfg, struct filter *filter, struct fc_metadata *metadata
   struct fc_program *program = lp_alloc(cfg->mem, sizeof(*program));
   struct bird_fc_insn *code = lp_alloc(cfg->mem, b.count * sizeof(*code));
   memcpy(code, b.code, b.count * sizeof(*code));
+  if (b.check_count)
+  {
+    uint size = b.check_count * sizeof(*b.checks);
+    result.checks = memcpy(lp_alloc(cfg->mem, size), b.checks, size);
+    result.check_count = b.check_count;
+  }
   if (b.match_count)
   {
     uint bytes = b.match_count * sizeof(*b.matches);
@@ -685,6 +707,14 @@ fc_read(struct f_eval_ctx *ctx, uint32_t id)
   switch (kind)
   {
   case READ_LENGTH: return net_pxlen(ctx->route->net->n.addr);
+  case READ_ROA:
+  {
+    const struct fc_roa *check = ctx->program->checks + (id >> 8);
+    const net_addr *prefix = ctx->route->net->n.addr;
+    if (check->table->addr_type != (prefix->type == NET_IP4 ? NET_ROA4 : NET_ROA6))
+      return ROA_UNKNOWN;
+    return net_roa_check(check->table->table, prefix, check->asn);
+  }
   case READ_CASE: return case_value(ctx, id);
   case FC_ITER_VALUE: return ctx->iterator_value;
   case APPLY_EDIT:
@@ -733,6 +763,10 @@ fc_prefetch(struct f_eval_ctx *ctx, uint32_t id)
   if ((id & 255) == READ_PREFIX)
     return trie_prefetch_target(ctx->program->matches[id >> 24]->val.ti, ctx->route->net->n.addr);
   if (id == READ_LENGTH) return ctx->route->net;
+#ifdef CONFIG_FAST_HELPERS
+  if ((id & 255) == READ_ROA)
+    return roa_prefetch_target(ctx->program->checks[id >> 8].table->table, ctx->route->net->n.addr);
+#endif
   return id >> 8 ? (void *) ctx->route->attrs->eattrs : (void *) ctx->route->attrs;
 }
 

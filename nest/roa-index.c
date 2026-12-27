@@ -268,6 +268,22 @@ roa_check_strides(const struct roa_node *node, const struct roa_query *query, ui
   return result;
 }
 
+const void *
+roa_prefetch_target(const rtable *table, const net_addr *prefix)
+{
+  const struct roa_index *index = table->roa_index;
+  if (!index || !index->pool) return table;
+  if (prefix->type == NET_IP4 && index->direct4 && prefix->pxlen > 16)
+    return index->direct4 + ip4_getbits(net4_prefix(prefix), 0, 16);
+  if (prefix->type == NET_IP6 && table->addr_type == NET_ROA6 && index->root.children)
+  {
+    u64 bit = 1ULL << roa_bits(prefix, 0, 6);
+    if (index->root.bitmap & bit)
+      return index->root.children[u64_popcount(index->root.bitmap & (bit - 1))];
+  }
+  return &index->root;
+}
+
 int
 roa_index_check(rtable *table, const net_addr *prefix, u32 asn)
 {

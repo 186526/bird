@@ -129,7 +129,44 @@ def exercise_directory(command):
     check(wait_directory(command, 0, False) == 0, "empty IPv4 index retained pages")
 
 
+def compiled_lookup(tmp, backend):
+    config = tmp / "bird.conf"
+    code = f'filter compiler "{backend}"; filter compiler mode sync;\n' + CONFIG + """
+protocol static candidates { ipv4;
+  route 10.1.2.0/24 blackhole;
+  route 10.1.2.128/25 blackhole;
+  route 192.0.2.0/24 blackhole;
+}
+filter authorized { if roa_check(r4, net, 43) = ROA_VALID then accept; reject; }
+filter invalid_origin { if roa_check(r4, net, 43) = ROA_INVALID then accept; reject; }
+filter no_record { if roa_check(r4, net, 43) = ROA_UNKNOWN then accept; reject; }
+"""
+    config.write_text(code)
+    proc, command = start(Path.cwd(), tmp, tmp / "cache", config)
+    try:
+        wait_ready(proc, tmp / "ctl")
+        expect(command, "10.1.2.0/24", 43, "VALID")
+        for name in ("authorized", "invalid_origin", "no_record"):
+            reply = command(f"show route count filter {name}")
+            check("1 of 3 routes" in reply, reply)
+        state = command("show memory")
+        check("loaded 3," in state and re.search(r"batches [1-9]", state), state)
+        command("disable parent4")
+        expect(command, "10.1.2.0/24", 43, "INVALID")
+        check("2 of 3 routes" in command("show route count filter invalid_origin"), "stale ROA result")
+        config.write_text(code.replace("43) = ROA_VALID", "42) = ROA_VALID"))
+        check("Reconfigur" in command("configure"), "ROA reload failed")
+        if backend == "llvm-aot":
+            state = command("show memory")
+            check("hits 2, misses 1" in state, state)
+    finally:
+        stop(proc)
+
+
 if __name__ == "__main__":
+    for backend in ("dummy", "llvm-aot"):
+        with TemporaryDirectory() as directory:
+            compiled_lookup(Path(directory), backend)
     with TemporaryDirectory() as directory:
         tmp = Path(directory)
         config = tmp / "bird.conf"

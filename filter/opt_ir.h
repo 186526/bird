@@ -20,6 +20,11 @@ struct fc_case {
   const struct f_tree *tree;
 };
 
+struct fc_roa {
+  const struct rtable_config *table;
+  uint32_t asn;
+};
+
 struct fc_program {
   struct f_opt_ir ir;
   struct bird_fc_compiled *compiled;
@@ -31,6 +36,8 @@ struct fc_program {
   uint32_t case_count;
   const struct fc_edit *edits;
   uint32_t edit_count;
+  const struct fc_roa *checks;
+  uint32_t check_count;
   uint32_t resume_pc;
   int pure;
   int loops;

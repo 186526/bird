@@ -227,6 +227,14 @@ fc_digest(const struct fc_program *program, const char *version, const char *opt
   hash_word(&ctx, program->match_count);
   for (uint pos = 0; pos < program->match_count; pos++)
     hash_match(&ctx, program->matches[pos]);
+  hash_word(&ctx, program->check_count);
+  for (uint pos = 0; pos < program->check_count; pos++)
+  {
+    const struct fc_roa *check = program->checks + pos;
+    hash_string(&ctx, check->table->name);
+    hash_word(&ctx, check->table->addr_type);
+    hash_word(&ctx, check->asn);
+  }
   hash_word(&ctx, program->case_count);
   for (uint pos = 0; pos < program->case_count; pos++)
   {
