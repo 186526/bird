@@ -210,6 +210,7 @@ mrt_dump_message(buffer *b, int fd)
 
 struct mrt_stream {
   struct mrt_table_dump_state dump;
+  struct bgp_write_state encoder;
   struct mrt_append *pending;
   timer *retry;
   btime blocked_since, deadline;
@@ -771,6 +772,7 @@ mrt_table_dump_init(pool *pp)
   struct mrt_stream *stream = mb_allocz(pool, sizeof(*stream));
   struct mrt_table_dump_state *s = &stream->dump;
 
+  s->bws = &stream->encoder;
   s->pool = pool;
   s->linpool = lp_new(pool);
   s->peer_lp = lp_new(pool);
@@ -846,8 +848,7 @@ static int
 mrt_table_dump_step(struct mrt_table_dump_state *s)
 {
   struct mrt_stream *stream = mrt_stream(s);
-  struct bgp_write_state bws = { .as4_session = 1, .ignore_non_bgp_attrs = 1 };
-  s->bws = &bws;
+  stream->encoder = (struct bgp_write_state) { .as4_session = 1, .ignore_non_bgp_attrs = 1 };
 #ifdef CONFIG_CLI_SCHEDULING
   stream->deadline = current_time_now() + 5 MS_;
   s->max = 256;
