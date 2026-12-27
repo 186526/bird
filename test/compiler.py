@@ -294,11 +294,35 @@ def predicates(root, tmp, plugin, mode):
     print(f"{plugin} {mode} predicates passed", flush=True)
 
 
+def saturation(root, tmp):
+    config = tmp / "bird.conf"
+    settings = 'router id 192.0.2.1; protocol device {} filter compiler "dummy"; filter compiler mode async;'
+    filters = [f'filter queued{number} {{ if preference = {number} then accept; reject; }}'
+               for number in range(80)]
+    config.write_text("\n".join([settings, *filters]))
+    proc, command = start(root, tmp, tmp / "fc", config)
+    try:
+        wait_ready(proc, tmp / "ctl")
+        for _ in range(3):
+            check("Reconfigured" in command("configure"), "saturated reload failed")
+        for _ in range(250):
+            memory = command("show memory")
+            if "loaded 80," in memory:
+                check("misses 80, failed 0" in memory, memory)
+                return
+            time.sleep(.02)
+        raise RuntimeError(memory)
+    finally:
+        stop(proc)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--build", type=Path, default=Path.cwd())
     parser.add_argument("--reloads", type=int, default=100)
     args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        saturation(args.build.resolve(), Path(tmp))
     for plugin, mode in (("dummy", "off"), ("dummy", "sync"), ("llvm-aot", "sync")):
         with tempfile.TemporaryDirectory() as tmp:
             predicates(args.build.resolve(), Path(tmp), plugin, mode)

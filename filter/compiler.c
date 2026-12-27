@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include "nest/bird.h"
 #include "lib/aux_worker.h"
+#include "lib/timer.h"
 #include "nest/cli.h"
 #include "filter/f-inst.h"
 #include "filter/compiler.h"
@@ -22,6 +23,9 @@ struct fc_config {
   int profile;
   uint64_t bytecode;
   u64 native, ir;
+  struct filter *pending;
+  timer *retry;
+  btime queue_deadline;
 };
 
 static struct fc_config *
@@ -125,6 +129,8 @@ fc_destroy(struct config *cfg)
 {
   if (!cfg->compiler) return;
   cfg->compiler->active = 0;
+  if (cfg->compiler->retry)
+    rfree(cfg->compiler->retry);
   for (struct filter *f = cfg->filter_roots; f; f = f->next_root)
   {
     if (f->program && f->program->compiled)
@@ -165,12 +171,12 @@ finish_task(struct aux_job *job)
   free(task);
 }
 
-static void
+static int
 prepare_program(struct config *cfg, struct fc_program *program, const char *opts)
 {
   struct fc_config *state = cfg->compiler;
   struct fc_task *task = calloc(1, sizeof(*task));
-  if (!task) { state->failed++; return; }
+  if (!task) { state->failed++; return 1; }
   task->job = (struct aux_job) { .work = build_task, .finish = finish_task, .bytes = sizeof(*task) };
   task->owner = state;
   task->program = program;
@@ -186,24 +192,63 @@ prepare_program(struct config *cfg, struct fc_program *program, const char *opts
 
   if (state->plugin->capabilities & BIRD_FC_CAP_AOT)
   {
-    if (fc_cache_path(&task->build, program, opts))
-      return finish_task(&task->job);
-    if (!fc_cache_load(&task->build))
+    int error = fc_cache_path(&task->build, program, opts);
+    if (error || !fc_cache_load(&task->build))
     {
-      task->success = 1;
-      return finish_task(&task->job);
+      task->success = !error;
+      finish_task(&task->job);
+      return 1;
     }
   }
-  state->missed++;
 #ifdef CONFIG_AUX_WORKERS
   if (cfg->compiler_mode == FC_ASYNC)
   {
-    if (!aux_submit(&task->job)) finish_task(&task->job);
-    return;
+    if (!aux_submit(&task->job))
+    {
+      fc_unref(state);
+      free(task);
+      return 0;
+    }
+    state->missed++;
+    return 1;
   }
 #endif
+  state->missed++;
   build_task(&task->job);
   finish_task(&task->job);
+  return 1;
+}
+
+static void submit_pending(struct config *cfg);
+
+static void
+retry_pending(timer *retry)
+{
+  submit_pending(retry->data);
+}
+
+static void
+submit_pending(struct config *cfg)
+{
+  struct fc_config *state = cfg->compiler;
+  while (state->pending)
+  {
+    struct fc_program *program = state->pending->program;
+    if (program && (!program->loops || (state->plugin->capabilities & BIRD_FC_CAP_LOOPS)) &&
+	!prepare_program(cfg, program, cfg->compiler_options ?: ""))
+    {
+      /* Retain just the config-owned cursor, never a queue of IR copies. */
+      if (!state->retry)
+	state->retry = tm_new_init(&root_pool, retry_pending, cfg, 0, 0);
+      if (!state->queue_deadline)
+	state->queue_deadline = current_time_now() + 30 S_;
+      if (current_time_now() < state->queue_deadline)
+	return tm_start(state->retry, 10 MS_);
+      if (!state->failed++)
+	log(L_WARN "Filter compiler queue timed out, using interpreter");
+    }
+    state->pending = state->pending->next_root;
+  }
 }
 
 void
@@ -216,8 +261,8 @@ fc_commit(struct config *cfg)
   state->refs = state->active = 1;
   state->profile = profile;
   if (!cfg->filter_roots) return;
-  const char *opts = cfg->compiler_options ?: "";
 #ifdef CONFIG_FILTER_COMPILER
+  const char *opts = cfg->compiler_options ?: "";
   const char *name = cfg->compiler_name;
 #ifdef CONFIG_LLVM_AOT
   if (!name) name = "llvm-aot";
@@ -230,8 +275,11 @@ fc_commit(struct config *cfg)
     f->program = fc_lower(cfg, f);
     if (!f->program) { state->skipped++; continue; }
     f->program->owner = state;
-    if (state->plugin && (!f->program->loops || (state->plugin->capabilities & BIRD_FC_CAP_LOOPS)))
-      prepare_program(cfg, f->program, opts);
+  }
+  if (state->plugin)
+  {
+    state->pending = cfg->filter_roots;
+    submit_pending(cfg);
   }
 }
 
