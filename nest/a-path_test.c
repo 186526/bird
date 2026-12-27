@@ -12,6 +12,7 @@
 #include "nest/route.h"
 #include "nest/attrs.h"
 #include "lib/resource.h"
+#include "lib/unaligned.h"
 #include "filter/data.h"
 
 #define TESTS_NUM 30
@@ -62,6 +63,70 @@ t_as_path_match(void)
     tmp_flush();
   }
 
+  return 1;
+}
+
+static int
+t_path_mask_sets(void)
+{
+  const uint types[] = { AS_PATH_SEQUENCE, AS_PATH_SET, AS_PATH_CONFED_SET, AS_PATH_CONFED_SEQUENCE };
+  const u32 values[] = { 1, 1, 3, 4, 5, 6, 7, 7 };
+  struct adata *path = lp_alloc_adata(tmp_linpool, 40);
+  byte *pos = path->data;
+  for (uint index = 0; index < ARRAY_SIZE(types); index++)
+  {
+    *pos++ = types[index];
+    *pos++ = 2;
+    put_u32(pos, values[index * 2]);
+    put_u32(pos + 4, values[index * 2 + 1]);
+    pos += 8;
+  }
+
+  struct f_tree range = { .from = { .type = T_INT, .val.i = 7 },
+                          .to = { .type = T_INT, .val.i = 8 } };
+  struct f_path_mask_item parts[] = {
+    { .kind = PM_LOOP }, { .kind = PM_ASN, .asn = 1 },
+    { .kind = PM_ASN, .asn = 3 }, { .kind = PM_ASN, .asn = 4 },
+    { .kind = PM_ASN_RANGE, .from = 5, .to = 6 },
+    { .kind = PM_LOOP }, { .kind = PM_ASN_SET, .set = &range },
+  };
+  struct f_path_mask *mask = tmp_alloc(sizeof(*mask) + sizeof(parts));
+  mask->len = ARRAY_SIZE(parts);
+  memcpy(mask->item, parts, sizeof(parts));
+  bt_assert(as_path_match(path, mask));
+  mask->item[3].asn = 2;
+  bt_assert(!as_path_match(path, mask));
+  mask->item[3].kind = PM_ASTERISK;
+  bt_assert(as_path_match(path, mask));
+  mask->item[6].set = NULL;
+  bt_assert(!as_path_match(path, mask));
+  tmp_flush();
+  return 1;
+}
+
+static int
+t_path_mask_boundary(void)
+{
+  struct adata *path = lp_alloc_adata(tmp_linpool, 2 + 64 * 4);
+  path->data[0] = AS_PATH_SEQUENCE;
+  struct f_path_mask *mask = tmp_alloc(sizeof(*mask) + 2 * sizeof(mask->item[0]));
+  mask->len = 2;
+  mask->item[0].kind = PM_LOOP;
+  mask->item[1] = (struct f_path_mask_item) { .kind = PM_ASN, .asn = 4200000000U };
+  for (uint count = 63; count <= 64; count++)
+  {
+    path->data[1] = count;
+    path->length = 2 + 4 * count;
+    for (uint index = 0; index < count; index++)
+      put_u32(path->data + 2 + index * 4, 4200000000U);
+    bt_assert(as_path_match(path, mask));
+    put_u32(path->data + path->length - 4, 23);
+    bt_assert(!as_path_match(path, mask));
+    mask->item[1].kind = PM_QUESTION;
+    bt_assert(as_path_match(path, mask));
+    mask->item[1].kind = PM_ASN;
+  }
+  tmp_flush();
   return 1;
 }
 
@@ -200,6 +265,8 @@ main(int argc, char *argv[])
   bt_init(argc, argv);
 
   bt_test_suite(t_as_path_match, "Testing AS path matching and some a-path utilities.");
+  bt_test_suite(t_path_mask_sets, "Repeated AS sets and confederation segments");
+  bt_test_suite(t_path_mask_boundary, "Path masks on both sides of the bitset limit");
   bt_test_suite(t_path_format, "Testing formating as path into byte buffer");
   bt_test_suite(t_path_include, "Testing including a AS number in AS path");
   // bt_test_suite(t_as_path_converting, "Testing as_path_convert_to_*() output constancy");

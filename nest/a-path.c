@@ -918,6 +918,79 @@ match_sequence(const struct adata *path, const struct f_path_mask *mask)
   }
   return !!(active & end);
 }
+
+/* A successful match inside a run of AS_SETs can stop at any remaining
+ * set in that run, or at the first position following it. Keep the terminal
+ * bit outside sets so the scan also works for a path ending in AS_SET. */
+static u64
+pm_advance(const struct pm_pos *positions, u64 sets, u64 pending,
+	   const struct f_path_mask_item *item)
+{
+  u32 low = 0, high = 0;
+  if (item->kind == PM_ASN)
+    low = high = item->asn;
+  else if (item->kind == PM_ASN_RANGE)
+  {
+    low = item->from;
+    high = item->to;
+  }
+
+  u64 reached = 0;
+  while (pending)
+  {
+    uint index = __builtin_ctzll(pending);
+    u64 current = 1ULL << index;
+    pending &= pending - 1;
+    if (!pm_match(positions + index, item, low, high))
+      continue;
+
+    if (sets & current)
+    {
+      u64 after = ~sets & -current;
+      u64 stop = after & -after;
+      reached |= (stop - current) | stop;
+    }
+    else
+      reached |= current << 1;
+  }
+  return reached;
+}
+
+static int
+match_positions(const struct pm_pos *positions, uint count, const struct f_path_mask *mask)
+{
+  u64 end = 1ULL << count;
+  u64 active = 1, sets = 0;
+  for (uint index = 0; index < count; index++)
+    sets |= (u64) positions[index].set << index;
+
+  int repeat = 0;
+  for (uint index = 0; index < mask->len; index++)
+  {
+    const struct f_path_mask_item *item = &mask->item[index];
+    if (item->kind == PM_ASTERISK)
+      active = (active | -active) & (end | (end - 1));
+    else if (item->kind == PM_LOOP)
+      repeat = 1;
+    else
+    {
+      if (item->kind == PM_ASN_EXPR)
+        bug("Expressions should be evaluated on AS path mask construction.");
+      u64 pending = active & (end - 1);
+      active = 0;
+      do
+      {
+        u64 reached = pm_advance(positions, sets, pending, item);
+        /* A set may reach itself. Never repeat an already visited state. */
+        pending = reached & ~active & ~pending & (end - 1);
+        active |= reached;
+      } while (repeat && pending);
+      if (!active) return 0;
+      repeat = 0;
+    }
+  }
+  return !!(active & end) && (!mask->len || mask->item[mask->len-1].kind != PM_LOOP);
+}
 #endif
 
 /* AS path matching is nontrivial. Because AS path can
@@ -948,6 +1021,12 @@ as_path_match(const struct adata *path, const struct f_path_mask *mask)
 #ifdef CONFIG_FAST_HELPERS
   int result = match_sequence(path, mask);
   if (result >= 0) return result;
+  if (path->length / BS < 64)
+  {
+    struct pm_pos positions[64];
+    uint count = parse_path(path, positions);
+    return match_positions(positions, count, mask);
+  }
 #endif
   struct pm_pos *pos = tmp_alloc((sizeof *pos) * (path->length / BS + 1));
 
