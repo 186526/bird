@@ -299,6 +299,7 @@ interpret_from(struct filter_state *fs, const struct f_line *line, uint argc, co
 
   /* Initialize the filter stack */
   struct filter_stack *fstk = fs->stack;
+  uint64_t *steps = fc_bytecode_counter();
 
   /* Set the arguments and top-level variables */
   fstk->vcnt = line->vars + line->args;
@@ -316,6 +317,8 @@ interpret_from(struct filter_state *fs, const struct f_line *line, uint argc, co
   while (fstk->ecnt > 0) {
     while (curline.pos < curline.line->len) {
       const struct f_line_item *what = &(curline.line->items[curline.pos++]);
+      if (steps)
+        (*steps)++;
 
       switch (what->fi_code) {
 #define res fstk->vstk[fstk->vcnt]

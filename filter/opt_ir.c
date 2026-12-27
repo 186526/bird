@@ -548,6 +548,7 @@ fc_interpret(struct f_eval_ctx *ctx)
   uint values[BIRD_FC_SLOTS];
   for (uint pc = 0; pc < ir->count; pc++)
   {
+    if (ctx->ir_steps) (*ctx->ir_steps)++;
     struct bird_fc_insn op = ir->code[pc];
     switch (op.op)
     {

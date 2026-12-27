@@ -8,6 +8,7 @@ struct f_eval_ctx {
   struct filter_state *state;
   struct rte *route;
   const struct fc_program *program;
+  u64 *ir_steps;
 #ifdef CONFIG_FAST_HELPERS
   struct f_path_cache path;
 #endif

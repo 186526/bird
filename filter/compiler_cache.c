@@ -34,8 +34,8 @@ fc_cache_path(struct fc_build *build, const struct fc_program *program, const ch
     return -1;
 
   char key[SHA256_HEX_SIZE], backend[PATH_MAX];
-  int size = snprintf(backend, sizeof(backend), "%zu:%s%s", strlen(build->plugin->name),
-                      build->plugin->name, build->plugin->version);
+  int size = snprintf(backend, sizeof(backend), "%zu:%s%s:%d", strlen(build->plugin->name),
+                      build->plugin->name, build->plugin->version, getenv("BIRD_FC_PROFILE") != NULL);
   if (size < 0 || (size_t) size >= sizeof(backend))
     return -1;
   fc_digest(program, backend, opts, key);

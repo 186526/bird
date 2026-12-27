@@ -60,7 +60,10 @@ static uint32_t
 eval(struct bird_fc_compiled *self, struct f_eval_ctx *ctx)
 {
   struct artifact *obj = self->priv;
-  return obj->eval(ctx, obj->host->helpers->read, obj->host->fallback_step);
+  uint32_t result = obj->eval(ctx, obj->host->helpers->read, obj->host->fallback_step);
+  if (result >> 16)
+    obj->host->helpers->account_native(ctx, result >> 16);
+  return result & 0xffff;
 }
 
 static size_t
@@ -70,6 +73,16 @@ batch(struct bird_fc_compiled *self, struct f_eval_ctx *const *contexts, size_t 
   if (!count || count > BIRD_FC_WIDTH) return 0;
   obj->batch(contexts, count, out, obj->host->helpers->read,
              obj->host->fallback_step, obj->host->helpers->prefetch);
+  if (out[0] >> 16)
+  {
+    uint32_t total = 0;
+    for (size_t pos = 0; pos < count; pos++)
+    {
+      total += out[pos] >> 16;
+      out[pos] &= 0xffff;
+    }
+    obj->host->helpers->account_native(contexts[0], total);
+  }
   return count;
 }
 
@@ -189,6 +202,7 @@ static void *
 init(const struct bird_fc_host_api *host, const char *options)
 {
   if (host->abi_version != BIRD_FC_ABI_VERSION || host->size < sizeof(*host)) return NULL;
+  if (host->helpers->size < sizeof(*host->helpers) || !host->helpers->account_native) return NULL;
   if (*options && strcmp(options, "opt-level=2") && strcmp(options, "opt-level=3")) return NULL;
   struct llvm_instance *compiler = calloc(1, sizeof(*compiler));
   if (!compiler) return NULL;
@@ -202,6 +216,6 @@ init(const struct bird_fc_host_api *host, const char *options)
 
 const struct bird_fc_plugin bird_fc_plugin_v1 = {
   BIRD_FC_ABI_VERSION, sizeof(struct bird_fc_plugin), BIRD_FC_CAP_AOT | BIRD_FC_CAP_BATCH_CORO,
-  "llvm-aot", "1.0-" LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
+  "llvm-aot", "1.1-" LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
   init, compile, load, free
 };

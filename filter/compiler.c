@@ -19,7 +19,24 @@ struct fc_config {
   void *handle, *instance;
   uint refs, active, hits, loaded, missed, failed, skipped;
   u64 calls, batches, fallbacks;
+  int profile;
+  uint64_t bytecode;
+  u64 native, ir;
 };
+
+static struct fc_config *
+profile_state(void)
+{
+  struct fc_config *state = config ? config->compiler : NULL;
+  return state && state->profile ? state : NULL;
+}
+
+uint64_t *
+fc_bytecode_counter(void)
+{
+  struct fc_config *state = profile_state();
+  return state ? &state->bytecode : NULL;
+}
 
 struct fc_task {
   struct aux_job job;
@@ -55,7 +72,15 @@ fc_log(int level UNUSED, const char *message)
   fprintf(stderr, "bird filter compiler: %s\n", message);
 }
 
-static const struct bird_fc_helpers helpers = { sizeof(helpers), fc_read, fc_prefetch };
+static void
+account_native(struct f_eval_ctx *ctx UNUSED, uint32_t instructions)
+{
+  struct fc_config *state = profile_state();
+  if (state)
+    state->native += instructions;
+}
+
+static const struct bird_fc_helpers helpers = { sizeof(helpers), fc_read, fc_prefetch, account_native };
 static const struct bird_fc_host_api host = {
   BIRD_FC_ABI_VERSION, sizeof(host), &helpers, fc_fallback, malloc, free, fc_log
 };
@@ -184,10 +209,13 @@ prepare_program(struct config *cfg, struct fc_program *program, const char *opts
 void
 fc_commit(struct config *cfg)
 {
-  if (cfg->shutdown || cfg->compiler || !cfg->filter_roots) return;
+  int profile = getenv("BIRD_FC_PROFILE") != NULL;
+  if (cfg->shutdown || cfg->compiler || (!cfg->filter_roots && !profile)) return;
   struct fc_config *state = cfg->compiler = calloc(1, sizeof(*state));
   if (!state) return;
   state->refs = state->active = 1;
+  state->profile = profile;
+  if (!cfg->filter_roots) return;
   const char *opts = cfg->compiler_options ?: "";
 #ifdef CONFIG_FILTER_COMPILER
   const char *name = cfg->compiler_name;
@@ -217,6 +245,8 @@ fc_run(const struct filter *filter, struct filter_state *fs, struct rte *route)
     return program->compiled->eval_one(program->compiled, &ctx);
   }
 #ifdef CONFIG_FILTER_IR_OPT
+  struct fc_config *state = profile_state();
+  if (state) ctx.ir_steps = &state->ir;
   return fc_interpret(&ctx);
 #else
   return BIRD_FC_CONTINUE;
@@ -276,6 +306,9 @@ fc_show(struct cli *c)
 {
   struct fc_config *state = config->compiler;
   if (!state) return;
+  if (state->profile)
+    cli_printf(c, -1018, "Filter instructions: native %lu, optimized IR %lu, bytecode %lu",
+               state->native, state->ir, (u64) state->bytecode);
   cli_printf(c, -1018, "Filter compiler: %s, loaded %u, hits %u, misses %u, failed %u, interpreted %u",
              state->plugin ? state->plugin->name : "off", state->loaded, state->hits,
              state->missed, state->failed, state->skipped);

@@ -3,6 +3,7 @@
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Transforms/PassBuilder.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct emitter {
@@ -11,6 +12,7 @@ struct emitter {
   LLVMBuilderRef builder;
   LLVMTypeRef word, ptr, read_type, eval_type;
   LLVMValueRef eval;
+  LLVMValueRef steps;
   const struct f_opt_ir *ir;
 };
 
@@ -46,6 +48,20 @@ arithmetic(struct emitter *gen, uint32_t op, LLVMValueRef left, LLVMValueRef rig
   return LLVMBuildZExt(builder, cmp, gen->word, "bool");
 }
 
+/* Only the private object format packs an instruction count with the verdict.
+ * The plugin removes the count before crossing the public ABI. */
+static void
+emit_result(struct emitter *gen, LLVMValueRef result)
+{
+  if (gen->steps)
+  {
+    LLVMValueRef steps = LLVMBuildLoad2(gen->builder, gen->word, gen->steps, "count");
+    LLVMValueRef high = LLVMBuildShl(gen->builder, steps, word(gen, 16), "high");
+    result = LLVMBuildOr(gen->builder, high, result, "profiled");
+  }
+  LLVMBuildRet(gen->builder, result);
+}
+
 static void
 emit_scalar(struct emitter *gen)
 {
@@ -55,10 +71,21 @@ emit_scalar(struct emitter *gen)
   LLVMBasicBlockRef labels[BIRD_FC_SLOTS] = {};
   for (unsigned pc = 0; pc < gen->ir->count; pc++)
     labels[pc] = block(gen, eval, "op");
+  if (getenv("BIRD_FC_PROFILE"))
+  {
+    LLVMPositionBuilderAtEnd(builder, labels[0]);
+    gen->steps = LLVMBuildAlloca(builder, gen->word, "steps");
+    LLVMBuildStore(builder, word(gen, 0), gen->steps);
+  }
   for (unsigned pc = 0; pc < gen->ir->count; pc++)
   {
     struct bird_fc_insn op = gen->ir->code[pc];
     LLVMPositionBuilderAtEnd(builder, labels[pc]);
+    if (gen->steps && (op.op != FC_STEP))
+    {
+      LLVMValueRef count = LLVMBuildLoad2(builder, gen->word, gen->steps, "executed");
+      LLVMBuildStore(builder, LLVMBuildAdd(builder, count, word(gen, 1), "inc"), gen->steps);
+    }
     LLVMValueRef args[] = { LLVMGetParam(eval, 0), word(gen, op.imm) };
     LLVMValueRef left = values[op.left];
     switch (op.op)
@@ -69,10 +96,10 @@ emit_scalar(struct emitter *gen)
       values[pc] = LLVMBuildCall2(builder, gen->read_type, LLVMGetParam(eval, 1), args, 2, "read");
       break;
     case FC_STEP:
-      LLVMBuildRet(builder, LLVMBuildCall2(builder, gen->read_type, LLVMGetParam(eval, 2), args, 2, "resume"));
+      emit_result(gen, LLVMBuildCall2(builder, gen->read_type, LLVMGetParam(eval, 2), args, 2, "resume"));
       continue;
     case FC_RETURN:
-      LLVMBuildRet(builder, args[1]);
+      emit_result(gen, args[1]);
       continue;
     case FC_BRANCH:
       LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntNE, left, word(gen, 0), "test"),

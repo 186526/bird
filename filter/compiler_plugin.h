@@ -37,6 +37,7 @@ struct bird_fc_helpers {
   uint32_t size;
   uint32_t (*read)(struct f_eval_ctx *, uint32_t id);
   const void *(*prefetch)(struct f_eval_ctx *, uint32_t id);
+  void (*account_native)(struct f_eval_ctx *, uint32_t instructions);
 };
 
 struct bird_fc_host_api {
