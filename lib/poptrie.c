@@ -261,6 +261,52 @@ build6(struct index_pool *pool, const struct f_trie_node6 *root)
   return level;
 }
 
+static inline const struct entry6 *
+lookup_entry6(const struct level6 *level, uint key)
+{
+  u64 group = 1ULL << (key >> 6);
+  if (!(level->groups & group))
+    return NULL;
+
+  const struct bucket6 *bucket = &level->buckets[rank6(level->groups, group)];
+  u64 bit = 1ULL << (key & 63);
+  if (!(bucket->slots & bit))
+    return NULL;
+
+  return &level->entries[bucket->first + rank6(bucket->slots, bit)];
+}
+
+/* Prefetch the first address-dependent entry without walking the cold path. */
+const void *
+trie_prefetch_target(const struct f_trie *trie, const net_addr *net)
+{
+  if (net->pxlen < TRIE_STEP)
+    return &trie->root;
+
+  if (trie->ipv4 == 1 && (net->type == NET_IP4 || net->type == NET_VPN4 || net->type == NET_ROA4))
+  {
+    ip4_addr addr = net4_prefix(net);
+    if (trie->index && net->pxlen >= 16)
+      return trie->index->root4 + (_I(addr) >> 16);
+    const struct f_trie_node4 *root = &trie->root.v4;
+    return root->c[ip4_getbits(addr, 0, TRIE_STEP)] ?: root;
+  }
+
+  if (trie->ipv4 == 0 && (net->type == NET_IP6 || net->type == NET_VPN6 || net->type == NET_ROA6))
+  {
+    ip6_addr addr = net6_prefix(net);
+    if (trie->index && net->pxlen >= 12)
+    {
+      const struct entry6 *entry = lookup_entry6(trie->index->root6, window6(addr, 0));
+      if (entry) return entry;
+    }
+    const struct f_trie_node6 *root = &trie->root.v6;
+    return root->c[ip6_getbits(addr, 0, TRIE_STEP)] ?: root;
+  }
+
+  return &trie->root;
+}
+
 int
 poptrie6_lookup(const struct prefix_index *index, ip6_addr addr, uint plen,
 		const struct f_trie_node6 **frame)
@@ -275,17 +321,10 @@ poptrie6_lookup(const struct prefix_index *index, ip6_addr addr, uint plen,
       break;
     }
 
-    uint key = window6(addr, (*frame)->plen);
-    u64 group = 1ULL << (key >> 6);
-    if (!(level->groups & group))
+    const struct entry6 *entry = lookup_entry6(level, window6(addr, (*frame)->plen));
+    if (!entry)
       break;
 
-    const struct bucket6 *bucket = &level->buckets[rank6(level->groups, group)];
-    u64 bit = 1ULL << (key & 63);
-    if (!(bucket->slots & bit))
-      break;
-
-    const struct entry6 *entry = &level->entries[bucket->first + rank6(bucket->slots, bit)];
     if (ip6_getbit(entry->accept, plen - 1))
       return 1;
     *frame = entry->frame;

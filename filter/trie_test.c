@@ -584,11 +584,35 @@ t_bench_trie_datasets_random(void)
 }
 
 
+static void
+check_local_masks(int ipv4)
+{
+  struct f_trie *left = f_new_trie(tmp_linpool, 0);
+  struct f_trie *right = f_new_trie(tmp_linpool, 0);
+  net_addr first, second;
+  if (ipv4)
+  {
+    net_fill_ip4(&first, ip4_from_u32(0x0a000000), 17);
+    net_fill_ip4(&second, ip4_from_u32(0x0a008000), 17);
+  }
+  else
+  {
+    net_fill_ip6(&first, ip6_build(0x20010000, 0, 0, 0), 17);
+    net_fill_ip6(&second, ip6_build(0x20018000, 0, 0, 0), 17);
+  }
+  trie_add_prefix(left, &first, 17, 17);
+  trie_add_prefix(right, &second, 17, 17);
+  bt_assert(trie_match_net(left, &first) && !trie_match_net(right, &first));
+  bt_assert(!trie_same(left, right));
+}
+
 static int
 t_trie_same(void)
 {
   bt_bird_init();
   bt_config_parse(BT_CONFIG_SIMPLE);
+  check_local_masks(1);
+  check_local_masks(0);
 
   int v6 = 0;
   for (int round = 0; round < TESTS_NUM*4; round++)
@@ -882,6 +906,18 @@ check_index(const struct f_trie *trie, int ipv4)
   uint maximum = ipv4 ? 32 : 128;
   uint count = ipv4 ? POPTRIE4_MIN_PREFIXES : POPTRIE6_MIN_PREFIXES;
   net_addr net;
+  index_prefix(&net, !ipv4, 0, 16);
+  bt_assert(trie_prefetch_target(trie, &net) == &trie->root);
+  index_prefix(&net, ipv4, 0, 0);
+  bt_assert(trie_prefetch_target(trie, &net) == &trie->root);
+  index_prefix(&net, ipv4, 0, maximum);
+  const void *child = trie_prefetch_target(&plain, &net);
+  bt_assert(child && child != &plain.root);
+  if (trie->index)
+  {
+    const void *entry = trie_prefetch_target(trie, &net);
+    bt_assert(entry && entry != &trie->root && entry != child);
+  }
   for (uint pos = 0; pos < count; pos++)
   {
     index_prefix(&net, ipv4, pos, maximum);

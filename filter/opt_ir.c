@@ -3,6 +3,7 @@
 #include "nest/bird.h"
 #include "nest/route.h"
 #include "nest/attrs.h"
+#include "lib/poptrie.h"
 #include "filter/f-inst.h"
 #include "filter/eval_ctx.h"
 #include "filter/opt_ir.h"
@@ -675,7 +676,8 @@ const void *
 fc_prefetch(struct f_eval_ctx *ctx, uint32_t id)
 {
   if ((id & 255) == READ_CASE) id = ctx->program->cases[(id >> 8) & 255].selector;
-  if ((id & 255) == READ_PREFIX) return ctx->program->matches[id >> 24]->val.ti;
+  if ((id & 255) == READ_PREFIX)
+    return trie_prefetch_target(ctx->program->matches[id >> 24]->val.ti, ctx->route->net->n.addr);
   if (id == READ_LENGTH) return ctx->route->net;
   return id >> 8 ? (void *) ctx->route->attrs->eattrs : (void *) ctx->route->attrs;
 }

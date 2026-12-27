@@ -19,6 +19,7 @@ struct f_trie_node6;
 struct prefix_index;
 
 void trie_index_build_limit(struct f_trie *trie, size_t budget);
+const void *trie_prefetch_target(const struct f_trie *trie, const net_addr *net);
 
 /* Return true on a match in a skipped node, otherwise resume at *frame. */
 int poptrie4_lookup(const struct prefix_index *index, ip4_addr addr, uint plen,
