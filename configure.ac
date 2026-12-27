@@ -289,7 +289,7 @@ AC_SUBST([iproutedir])
 DAEMON_LIBS=
 AC_SUBST(DAEMON_LIBS)
 
-m4_foreach_w([feature], [fast-helpers], [
+m4_foreach_w([feature], [fast-helpers memory-optimizations], [
   AC_ARG_ENABLE(feature, AS_HELP_STRING([--disable-]feature, [disable ]feature), [],
     [AS_VAR_SET([enable_]AS_TR_SH(feature), [yes])])
   AS_VAR_IF([enable_]AS_TR_SH(feature), [yes],

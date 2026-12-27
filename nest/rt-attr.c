@@ -828,6 +828,108 @@ ea_same(ea_list *x, ea_list *y)
   return 1;
 }
 
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+#define SHARED_LIMIT (64u << 20)
+#define SHARED_BUCKETS (1u << 15)
+struct shared_attr {
+  struct shared_attr *next;
+  uint refs, bucket;
+  u64 bloom;
+  adata value;
+};
+
+/* Like rta_hash_table, owned exclusively by the routing thread. */
+static struct {
+  struct shared_attr **buckets;
+  uint bytes, peak, bloom_bytes, bloom_peak, skips;
+} shared;
+
+static struct shared_attr *
+shared_get(const eattr *attr)
+{
+  const adata *value = attr->u.ptr;
+  if (value->length < 24) return NULL;
+  if (attr->type != EAF_TYPE_AS_PATH && attr->type != EAF_TYPE_INT_SET &&
+      attr->type != EAF_TYPE_EC_SET && attr->type != EAF_TYPE_LC_SET) return NULL;
+  if (!shared.buckets)
+  {
+    shared.bytes = SHARED_BUCKETS * sizeof(*shared.buckets);
+    shared.buckets = mb_allocz(rta_pool, shared.bytes);
+  }
+  uint slot = mem_hash(value->data, value->length) & (SHARED_BUCKETS - 1);
+  for (struct shared_attr *entry = shared.buckets[slot]; entry; entry = entry->next)
+    if (adata_same(&entry->value, value))
+    {
+      entry->refs++;
+      return entry;
+    }
+
+  uint size = sizeof(struct shared_attr) + value->length;
+  if (size > SHARED_LIMIT - shared.bytes) { shared.skips++; return NULL; }
+  struct shared_attr *entry = mb_alloc(rta_pool, size);
+  *entry = (struct shared_attr) { .next = shared.buckets[slot], .bucket = slot, .refs = 1 };
+  memcpy(&entry->value, value, sizeof(adata) + value->length);
+  shared.buckets[slot] = entry;
+  shared.bytes += size;
+  shared.peak = MAX(shared.bytes, shared.peak);
+#ifdef CONFIG_FAST_HELPERS
+  if (value->length >= 16 * sizeof(u32) && value->length % sizeof(u32) == 0)
+  {
+    const u32 *words = (const u32 *) value->data;
+    for (uint pos = 0; pos < value->length / sizeof(u32); pos++)
+      entry->bloom |= 1ULL << (u32_hash(words[pos]) >> 26);
+    shared.bloom_bytes += sizeof(u64);
+    shared.bloom_peak = MAX(shared.bloom_bytes, shared.bloom_peak);
+  }
+#endif
+  return entry;
+}
+
+static void
+shared_put(const adata *value)
+{
+  struct shared_attr *entry = SKIP_BACK(struct shared_attr, value, (adata *) value);
+  if (--entry->refs) return;
+  struct shared_attr **link = shared.buckets + entry->bucket;
+  while (*link != entry) link = &(*link)->next;
+  *link = entry->next;
+  shared.bytes -= sizeof(*entry) + value->length;
+  if (entry->bloom) shared.bloom_bytes -= sizeof(u64);
+  mb_free(entry);
+  if (shared.bytes == SHARED_BUCKETS * sizeof(*shared.buckets))
+  {
+    mb_free(shared.buckets);
+    shared.buckets = NULL;
+    shared.bytes = 0;
+  }
+}
+#endif
+
+u64
+ea_bloom(const ea_list *list UNUSED, const eattr *attr UNUSED)
+{
+#if defined(CONFIG_MEMORY_OPTIMIZATIONS) && defined(CONFIG_FAST_HELPERS)
+  if (list && (list->flags & EALF_CACHED) && list->shared)
+  {
+    uint pos = attr - list->attrs;
+    if (pos < 32 && (list->shared & (1u << pos)))
+      return SKIP_BACK(struct shared_attr, value, attr->u.ptr)->bloom;
+  }
+#endif
+  return 0;
+}
+
+void
+rta_show_sharing(struct cli *c UNUSED)
+{
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  cli_printf(c, -1018, "Shared attributes: %u bytes, peak %u, limit %u, bypassed %u",
+	     shared.bytes, shared.peak, SHARED_LIMIT, shared.skips);
+  cli_printf(c, -1018, "Bloom indexes: %u bytes, peak %u, within shared attribute limit",
+	     shared.bloom_bytes, shared.bloom_peak);
+#endif
+}
+
 static inline ea_list *
 ea_list_copy(ea_list *o)
 {
@@ -838,10 +940,21 @@ ea_list_copy(ea_list *o)
     return NULL;
   ASSERT(!o->next);
   elen = adpos = sizeof(ea_list) + sizeof(eattr) * o->count;
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  struct shared_attr *copies[32];
+  uint interned = 0;
+#endif
 
   for(i=0; i<o->count; i++)
     {
       eattr *a = &o->attrs[i];
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+      if (i < ARRAY_SIZE(copies) && !(a->type & EAF_EMBEDDED) && (copies[i] = shared_get(a)))
+      {
+	interned |= 1u << i;
+	continue;
+      }
+#endif
       if (!(a->type & EAF_EMBEDDED))
 	elen += BIRD_ALIGN(sizeof(struct adata) + a->u.ptr->length, EA_DATA_ALIGN);
     }
@@ -858,9 +971,19 @@ ea_list_copy(ea_list *o)
   if (extra) ea_index_init(n);
 #endif
   n->flags |= EALF_CACHED;
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  n->shared = interned;
+#endif
   for(i=0; i<o->count; i++)
     {
       eattr *a = &n->attrs[i];
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+      if (i < ARRAY_SIZE(copies) && (interned & (1u << i)))
+      {
+	a->u.ptr = &copies[i]->value;
+	continue;
+      }
+#endif
       if (!(a->type & EAF_EMBEDDED))
 	{
 	  uint size_u = sizeof(struct adata) + a->u.ptr->length;
@@ -884,6 +1007,10 @@ ea_free(ea_list *o)
   if (o)
     {
       ASSERT(!o->next);
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+      for (uint mask = o->shared; mask; mask &= mask - 1)
+	shared_put(o->attrs[__builtin_ctz(mask)].u.ptr);
+#endif
 #ifdef CONFIG_FAST_HELPERS
       if (o->flags & EALF_INDEXED)
 	return mb_free((struct ea_index *) o - 1);
@@ -1300,14 +1427,14 @@ rta_insert(rta *r)
 }
 
 static void
-rta_rehash(void)
+rta_rehash(uint size)
 {
   uint ohs = rta_cache_size;
   uint h;
   rta *r, *n;
   rta **oht = rta_hash_table;
 
-  rta_cache_size = 2*rta_cache_size;
+  rta_cache_size = size;
   DBG("Rehashing rta cache from %d to %d entries.\n", ohs, rta_cache_size);
   rta_alloc_hash();
   for(h=0; h<ohs; h++)
@@ -1354,7 +1481,7 @@ rta_lookup(rta *o)
   rta_insert(r);
 
   if (++rta_cache_count > rta_cache_limit)
-    rta_rehash();
+    rta_rehash(rta_cache_size * 2);
 
   return r;
 }
@@ -1373,6 +1500,10 @@ rta__free(rta *a)
   ea_free(a->eattrs);
   a->cached = 0;
   sl_free(a);
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  if (rta_cache_size > 32 && rta_cache_count < rta_cache_size / 4)
+    rta_rehash(rta_cache_size / 2);
+#endif
 }
 
 rta *

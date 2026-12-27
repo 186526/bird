@@ -121,6 +121,7 @@ cmd_show_memory(void)
   cli_msg(-1018, "%-17s Effective    Overhead", "");
   print_size("Routing tables:", rmemsize(rt_table_pool));
   print_size("Route attributes:", rmemsize(rta_pool));
+  rta_show_sharing(this_cli);
   cli_msg(-1018, "Prefix indexes: %lu bytes, limit %u bytes per configuration",
           (u64) config->prefix_index_bytes, POPTRIE_MAX_BYTES);
   print_size("Protocols:", rmemsize(proto_pool));

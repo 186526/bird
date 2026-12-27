@@ -591,6 +591,9 @@ typedef struct ea_list {
   byte flags;				/* Flags: EALF_... */
   byte rfu;
   word count;				/* Number of attributes */
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  u32 shared;				/* Private to EALF_CACHED lists */
+#endif
   eattr attrs[0];			/* Attribute definitions themselves */
 } ea_list;
 
@@ -724,6 +727,8 @@ void nexthop_insert(struct nexthop **n, struct nexthop *y);
 int nexthop_is_sorted(struct nexthop *x);
 
 void rta_init(void);
+void rta_show_sharing(struct cli *);
+u64 ea_bloom(const ea_list *, const eattr *);
 static inline size_t rta_size(const rta *a) { return sizeof(rta) + sizeof(u32)*a->nh.labels; }
 #define RTA_MAX_SIZE (sizeof(rta) + sizeof(u32)*MPLS_MAX_LABEL_STACK)
 rta *rta_lookup(rta *);			/* Get rta equivalent to this one, uc++ */
