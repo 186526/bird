@@ -17,6 +17,7 @@ def memory(pid):
 def instrument(args):
     import bgp_table
     import phases
+    import meter as peer
 
     sequence = 0
 
@@ -35,12 +36,26 @@ def instrument(args):
     phase_end = phases.Meter.report
     finished = phases.Finished.__init__
 
-    def report(meter, what, until=None):
-        sizes = memory(meter.pid)
-        original(meter, what, until)
+    def record_result(meter, what, sizes):
         values = {unit: runs[meter.impl][-1] for unit, runs in meter.results[what].items()
                   if meter.impl in runs}
         record(what, values.pop("s"), values.pop("s of CPU"), sizes, values)
+
+    def report(meter, what, until=None):
+        # The derived Meter calls super().report before setting the time
+        # observed by its peers. It records the completed phase itself.
+        if type(meter).report is not report:
+            return original(meter, what, until)
+        sizes = memory(meter.pid)
+        original(meter, what, until)
+        record_result(meter, what, sizes)
+
+    peer_report = peer.Meter.report
+
+    def report_peer(instance, what, *args, **kwargs):
+        sizes = memory(instance.pid)
+        peer_report(instance, what, *args, **kwargs)
+        record_result(instance, what, sizes)
 
     def residual(meter, what, seconds=1.5):
         later(meter, what, seconds)
@@ -58,6 +73,7 @@ def instrument(args):
                {"VmHWM": values.get("peak")}, values)
 
     bgp_table.Meter.report = report
+    peer.Meter.report = report_peer
     bgp_table.Meter.note_later_memory = residual
     phases.Meter.report = phase_report
     phases.Finished.__init__ = program_end
