@@ -52,7 +52,7 @@ emit_scalar(struct emitter *gen)
   LLVMBuilderRef builder = gen->builder;
   LLVMValueRef eval = gen->eval;
   LLVMValueRef values[BIRD_FC_SLOTS] = {};
-  LLVMBasicBlockRef labels[BIRD_FC_SLOTS];
+  LLVMBasicBlockRef labels[BIRD_FC_SLOTS] = {};
   for (unsigned pc = 0; pc < gen->ir->count; pc++)
     labels[pc] = block(gen, eval, "op");
   for (unsigned pc = 0; pc < gen->ir->count; pc++)
@@ -80,7 +80,8 @@ emit_scalar(struct emitter *gen)
       continue;
     default: values[pc] = arithmetic(gen, op.op, left, values[op.right]);
     }
-    LLVMBuildBr(builder, labels[pc+1]);
+    if (pc + 1 < gen->ir->count)
+      LLVMBuildBr(builder, labels[pc+1]);
   }
 }
 

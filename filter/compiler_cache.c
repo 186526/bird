@@ -134,13 +134,20 @@ reserve_space(int lock, const char *path, off_t size)
     time_t last = 0;
     struct dirent *entry;
     rewinddir(dir);
-    while ((entry = readdir(dir)))
+    for (;;)
     {
+      errno = 0;
+      entry = readdir(dir);
+      if (!entry)
+        break;
       const char *name = entry->d_name;
       struct stat st;
       if (strlen(name) != 67 || strcmp(name+64, ".so") || !strcmp(name, replaced) ||
-          strspn(name, "0123456789abcdef") != 64 ||
-          fstatat(dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode))
+          strspn(name, "0123456789abcdef") != 64)
+        continue;
+      if (fstatat(lock, name, &st, AT_SYMLINK_NOFOLLOW))
+        break;
+      if (!S_ISREG(st.st_mode))
         continue;
       total += st.st_size;
       if (!oldest[0] || st.st_mtime < last)
@@ -149,8 +156,9 @@ reserve_space(int lock, const char *path, off_t size)
         last = st.st_mtime;
       }
     }
+    if (errno) break;
     if (total <= FC_CACHE_LIMIT) { allowed = 1; break; }
-    if (!oldest[0] || unlinkat(dirfd(dir), oldest, 0)) break;
+    if (!oldest[0] || unlinkat(lock, oldest, 0)) break;
   }
   closedir(dir);
   return allowed ? 0 : -1;

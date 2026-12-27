@@ -52,7 +52,9 @@ main(int argc, char **argv)
   FILE *stream = fopen(argv[3], "rb");
   if (!stream) return 1;
   size_t bytes = fread(code, 1, sizeof(code), stream);
-  int valid = bytes && !(bytes % sizeof(*code)) && fgetc(stream) == EOF && !ferror(stream);
+  int valid = bytes && !(bytes % sizeof(*code)) && !ferror(stream);
+  if (valid && (bytes == sizeof(code)))
+    valid = fgetc(stream) == EOF && !ferror(stream);
   fclose(stream);
   struct backend backend = { .pipeline = argv[1] };
   struct f_opt_ir ir = { sizeof(ir), bytes / sizeof(*code), code, argv[2] };
