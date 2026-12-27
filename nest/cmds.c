@@ -11,6 +11,7 @@
 #include "lib/poptrie.h"
 #include "nest/protocol.h"
 #include "nest/damping.h"
+#include "nest/roa-index.h"
 #include "nest/route.h"
 #include "nest/cli.h"
 #include "conf/conf.h"
@@ -128,6 +129,9 @@ cmd_show_memory(void)
           (u64) config->prefix_index_bytes, POPTRIE_MAX_BYTES);
   print_size("Protocols:", rmemsize(proto_pool));
   damping_show_memory(this_cli);
+#ifdef CONFIG_FAST_HELPERS
+  roa_index_show(this_cli);
+#endif
   print_size("Current config:", rmemsize(config_pool));
   struct resmem total = rmemsize(&root_pool);
 #ifdef HAVE_MMAP

@@ -108,6 +108,7 @@
 #include "filter/filter.h"
 #include "filter/compiler.h"
 #include "filter/data.h"
+#include "nest/roa-index.h"
 #include "lib/hash.h"
 #include "lib/alloca.h"
 #include "lib/flowspec.h"
@@ -295,6 +296,15 @@ net_route(rtable *tab, const net_addr *n)
 int
 net_roa_check(rtable *tab, const net_addr *n, u32 asn)
 {
+#ifdef CONFIG_FAST_HELPERS
+  if (((tab->addr_type == NET_ROA4) && (n->type == NET_IP4)) ||
+      ((tab->addr_type == NET_ROA6) && (n->type == NET_IP6)))
+  {
+    int result = roa_index_check(tab, n, asn);
+    if (result >= 0)
+      return result;
+  }
+#endif
   const net_addr_union *nu = SKIP_BACK(const net_addr_union, n, n);
   int anything = 0;
   struct fib_node *fn;
@@ -1591,6 +1601,11 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
 	    rte_trace(c, old, '>', "removed [sole]");
 	}
     }
+
+#ifdef CONFIG_FAST_HELPERS
+  if (net_is_roa(net->n.addr) && (rte_is_valid(old_best) != rte_is_valid(net->routes)))
+    roa_index_update(table, net);
+#endif
 
   /* Propagate the route change */
   rte_announce(table, RA_UNDEF, net, new, old, net->routes, old_best);

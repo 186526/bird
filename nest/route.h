@@ -177,6 +177,9 @@ typedef struct rtable {
 
   struct hmap id_map;
   struct hostcache *hostcache;
+#ifdef CONFIG_FAST_HELPERS
+  struct roa_index *roa_index;
+#endif
   struct rtable_config *config;		/* Configuration of this table */
   struct config *deleted;		/* Table doesn't exist in current configuration,
 					 * delete as soon as use_count becomes 0 and remove
