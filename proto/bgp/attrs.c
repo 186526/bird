@@ -2431,6 +2431,14 @@ use_deterministic_med(rte *r)
 int
 bgp_rte_recalculate(rtable *table, net *net, rte *new, rte *old, rte *old_best)
 {
+  /* A damped path is absent from its MED group until it is released. */
+  if (rte_is_damped(new))
+    new = NULL;
+  if (rte_is_damped(old))
+    old = NULL;
+  if (!new && !old)
+    return 0;
+
   rte *r, *s;
   rte *key = new ? new : old;
   u32 lpref = key->attrs->pref;

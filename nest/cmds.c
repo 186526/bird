@@ -10,6 +10,7 @@
 #include "filter/compiler.h"
 #include "lib/poptrie.h"
 #include "nest/protocol.h"
+#include "nest/damping.h"
 #include "nest/route.h"
 #include "nest/cli.h"
 #include "conf/conf.h"
@@ -126,6 +127,7 @@ cmd_show_memory(void)
   cli_msg(-1018, "Prefix indexes: %lu bytes, limit %u bytes per configuration",
           (u64) config->prefix_index_bytes, POPTRIE_MAX_BYTES);
   print_size("Protocols:", rmemsize(proto_pool));
+  damping_show_memory(this_cli);
   print_size("Current config:", rmemsize(config_pool));
   struct resmem total = rmemsize(&root_pool);
 #ifdef HAVE_MMAP

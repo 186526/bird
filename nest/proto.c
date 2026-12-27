@@ -19,6 +19,7 @@
 #include "nest/route.h"
 #include "nest/iface.h"
 #include "nest/mpls.h"
+#include "nest/damping.h"
 #include "nest/cli.h"
 #include "filter/filter.h"
 #include "filter/f-inst.h"
@@ -189,6 +190,7 @@ proto_add_channel(struct proto *p, struct channel_config *cf)
 
   init_list(&c->roa_subscriptions);
 
+  damping_configure(c, cf->damping);
   CALL(c->channel->init, c, cf);
 
   add_tail(&p->channels, &c->n);
@@ -205,6 +207,7 @@ proto_remove_channel(struct proto *p UNUSED, struct channel *c)
 
   CD(c, "Removed", c->name);
 
+  damping_free(c);
   rt_unlock_table(c->table);
   rem_node(&c->n);
   mb_free(c);
@@ -645,7 +648,7 @@ channel_do_down(struct channel *c)
   rem_node(&c->table_node);
   c->proto->active_channels--;
 
-  if ((c->stats.imp_routes + c->stats.filt_routes) != 0)
+  if ((c->stats.imp_routes + c->stats.filt_routes + c->stats.damped_routes) != 0)
     log(L_ERR "%s: Channel %s is down but still has some routes", c->proto->name, c->name);
 
   // bmap_free(&c->export_map);
@@ -673,6 +676,9 @@ channel_set_state(struct channel *c, uint state)
   DBG("%s reporting channel %s state transition %s -> %s\n", c->proto->name, c->name, c_states[cs], c_states[state]);
   if (state == cs)
     return;
+
+  if ((cs == CS_UP) && (state != CS_UP))
+    damping_channel_down(c);
 
   c->channel_state = state;
   c->last_state_change = current_time();
@@ -892,6 +898,12 @@ channel_reconfigure(struct channel *c, struct channel_config *cf)
 
   if (c->merge_limit != cf->merge_limit)
     export_changed = 1;
+
+  if (c->damping && c->in_limit.state == PLS_BLOCKED &&
+      (!cf->in_limit.action || cf->in_limit.limit > c->in_limit.limit))
+    import_changed = 1;
+
+  damping_configure(c, cf->damping);
 
   /* Reconfigure channel fields */
   c->in_filter = cf->in_filter;
@@ -1937,7 +1949,7 @@ static void
 channel_verify_limits(struct channel *c)
 {
   struct channel_limit *l;
-  u32 all_routes = c->stats.imp_routes + c->stats.filt_routes;
+  u32 all_routes = c->stats.imp_routes + c->stats.filt_routes + c->stats.damped_routes;
 
   l = &c->rx_limit;
   if (l->action && (all_routes > l->limit))
@@ -2113,6 +2125,9 @@ channel_show_stats(struct channel *c)
     cli_msg(-1006, "    Routes:         %u imported, %u exported, %u preferred",
 	    s->imp_routes, s->exp_routes, s->pref_routes);
 
+  if (s->damped_routes)
+    cli_msg(-1006, "                    %u suppressed by damping", s->damped_routes);
+
   cli_msg(-1006, "    Route change stats:     received   rejected   filtered    ignored   accepted");
   cli_msg(-1006, "      Import updates:     %10u %10u %10u %10u %10u",
 	  s->imp_updates_received, s->imp_updates_invalid,
@@ -2156,6 +2171,7 @@ channel_show_info(struct channel *c)
   channel_show_limit(&c->rx_limit, "Receive limit:");
   channel_show_limit(&c->in_limit, "Import limit:");
   channel_show_limit(&c->out_limit, "Export limit:");
+  damping_show_info(this_cli, c);
 
   if (c->channel_state != CS_DOWN)
     channel_show_stats(c);

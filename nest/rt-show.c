@@ -14,6 +14,7 @@
 #include "nest/protocol.h"
 #include "nest/cli.h"
 #include "nest/iface.h"
+#include "nest/damping.h"
 #include "filter/filter.h"
 #include "filter/compiler.h"
 #include "filter/data.h"
@@ -69,6 +70,9 @@ rt_show_rte(struct cli *c, byte *ia, rte *e, struct rt_show_data *d, int primary
 
   cli_printf(c, -1007, "%-20s %s [%s %s%s]%s%s", ia, rta_dest_name(a->dest),
 	     e->src->proto->name, tm, from, primary ? (sync_error ? " !" : " *") : "", info);
+
+  if (d->verbose)
+    damping_show_route(c, e);
 
   if (a->dest == RTD_UNICAST)
     for (nh = &(a->nh); nh; nh = nh->next)
@@ -127,6 +131,8 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d, uint verdict)
   int last_label = 0;
   int pass = 0;
 
+  int primary = n->routes && !rte_is_damped(n->routes);
+
   e = n->routes;
   if (d->resume_net)
   {
@@ -152,7 +158,11 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d, uint verdict)
 	return;
       }
       d->examined++;
-      if (rte_is_filtered(e) != d->filtered)
+      if (d->filtered && !rte_is_filtered(e))
+	continue;
+      if (d->damped && !(rte_is_damped(e) && !rte_is_filtered(e)))
+	continue;
+      if (!d->filtered && !d->damped && !rte_is_valid(e))
 	continue;
 
       d->rt_counter++;
@@ -235,7 +245,7 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d, uint verdict)
 	else
 	  ia[0] = 0;
 
-	rt_show_rte(c, ia, e, d, (e->net->routes == ee));
+	rt_show_rte(c, ia, e, d, primary && (e->net->routes == ee));
 	first_show = 0;
 	last_label = label;
       }
@@ -537,8 +547,10 @@ rt_show(struct rt_show_data *d)
   struct rt_show_data_rtable *tab;
   net *n;
 
-  /* Filtered routes are neither exported nor have sensible ordering */
-  if (d->filtered && (d->export_mode || d->primary_only))
+  /* Filtered and damped routes are neither exported nor have sensible ordering */
+  int invalid = d->filtered || d->damped;
+  if ((invalid && (d->export_mode || d->primary_only)) ||
+      (d->filtered && d->damped))
     cf_error("Incompatible show route options");
 
   rt_show_prepare_tables(d);

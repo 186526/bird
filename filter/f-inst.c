@@ -866,7 +866,8 @@
       eattr *e = ea_find(eal, da.ea_code);
 
       if (!e) {
-	RESULT_VAL(val_empty(da.f_type));
+	RESULT_VAL((da.ea_code == EA_DAMPING) ?
+	  ((struct f_val) { .type = T_BOOL, .val.i = 1 }) : val_empty(da.f_type));
 	break;
       }
 

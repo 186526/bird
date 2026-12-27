@@ -366,7 +366,7 @@ assert_assign(struct f_lval *lval, struct f_inst *expr, const char *start, const
 CF_DECLS
 
 CF_KEYWORDS_EXCLUSIVE(IN)
-CF_KEYWORDS(COMPILER, OPTIONS, MODE, SYNC, ASYNC)
+CF_KEYWORDS(COMPILER, OPTIONS, MODE, SYNC, ASYNC, DAMPING)
 CF_KEYWORDS(FUNCTION, PRINT, PRINTN, UNSET, RETURN,
 	ACCEPT, REJECT, ERROR,
 	INT, BOOL, IP, PREFIX, RD, MAC, PAIR, QUAD, EC, LC, ENUM,
@@ -424,6 +424,13 @@ conf: FILTER COMPILER TEXT ';' {
  | FILTER COMPILER MODE OFF ';' { new_config->compiler_mode = FC_OFF; }
  ;
 
+dynamic_attr: DAMPING {
+#ifndef CONFIG_DAMPING
+     cf_error("Damping is disabled");
+#endif
+     $$ = f_new_dynamic_attr(EAF_TYPE_INT, T_BOOL, EA_DAMPING);
+   }
+ ;
 filter_def:
    FILTER symbol {
      $2 = cf_define_symbol(new_config, $2, SYM_FILTER, filter, NULL);

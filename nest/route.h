@@ -276,9 +276,11 @@ typedef struct rte {
 #define REF_STALE	4		/* Route is stale in a refresh cycle */
 #define REF_DISCARD	8		/* Route is scheduled for discard */
 #define REF_MODIFY	16		/* Route is scheduled for modify */
+#define REF_DAMPED	32		/* Suppressed by import damping */
 
 /* Route is valid for propagation (may depend on other flags in the future), accepts NULL */
-static inline int rte_is_valid(rte *r) { return r && !(r->flags & REF_FILTERED); }
+static inline int rte_is_valid(rte *r) { return r && !(r->flags & (REF_FILTERED | REF_DAMPED)); }
+static inline int rte_is_damped(const rte *r) { return r && (r->flags & REF_DAMPED); }
 
 /* Route just has REF_FILTERED flag */
 static inline int rte_is_filtered(rte *r) { return !!(r->flags & REF_FILTERED); }
@@ -390,6 +392,7 @@ struct rt_show_data {
   struct config *running_on_config;
   struct krt_proto *kernel;
   int export_mode, addr_mode, primary_only, filtered, stats;
+  int damped;
   struct config *query_config;
   net_addr *resume_net;
   uint resume_id, examined, remaining;
@@ -550,6 +553,7 @@ const char *ea_custom_name(uint ea);
 #define EA_MPLS_CLASS		EA_CODE(PROTOCOL_NONE, 3)
 #define EA_ASPA_PROVIDERS	EA_CODE(PROTOCOL_NONE, 4)
 #define EA_EVPN_ESI		EA_CODE(PROTOCOL_NONE, 5)
+#define EA_DAMPING		EA_CODE(PROTOCOL_NONE, 6)
 
 #define EA_CODE_MASK 0xffff
 #define EA_CUSTOM_BIT 0x8000

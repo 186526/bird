@@ -79,7 +79,14 @@ cf_assert_type(const struct f_val val, enum f_type type)
 
 CF_DECLS
 
+%code requires {
+#include "nest/damping.h"
+}
+
 %union {
+  struct damping_config *dc;
+  struct damping_select d;
+  btime damping_interval;
   uint i;
   u32 i32;
   u64 i64;

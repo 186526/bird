@@ -1741,7 +1741,7 @@ static uint
 bgp_batch_ip(struct bgp_parse_state *s, byte *pos, uint len, rta *attrs)
 {
   struct channel *channel = &s->channel->c;
-  if (!attrs || s->add_path || s->mpls || channel->in_table ||
+  if (!attrs || s->add_path || s->mpls || channel->in_table || channel->damping ||
       !fc_can_batch(channel->in_filter))
     return 0;
 

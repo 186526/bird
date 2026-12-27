@@ -2992,8 +2992,17 @@ bgp_postconfig(struct proto_config *CF)
     cf_error("AO authentication not supported on dynamic BGP sessions");
 
   struct bgp_channel_config *cc;
+  int damping_warned = 0;
   BGP_CF_WALK_CHANNELS(cf, cc)
   {
+    if (interior && cc->c.damping)
+      {
+	if (!damping_warned)
+	  cf_warn("Route damping is disabled on internal BGP sessions");
+	cc->c.damping = NULL;
+	damping_warned = 1;
+      }
+
     /* Handle undefined import filter */
     if (cc->c.in_filter == FILTER_UNDEF)
       if (interior)

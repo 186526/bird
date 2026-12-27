@@ -99,6 +99,7 @@
 #include "nest/protocol.h"
 #include "nest/iface.h"
 #include "nest/mpls.h"
+#include "nest/damping.h"
 #include "lib/resource.h"
 #include "lib/event.h"
 #include "lib/timer.h"
@@ -108,7 +109,6 @@
 #include "filter/compiler.h"
 #include "filter/data.h"
 #include "lib/hash.h"
-#include "lib/string.h"
 #include "lib/alloca.h"
 #include "lib/flowspec.h"
 
@@ -1300,11 +1300,11 @@ rte_same(rte *x, rte *y)
   return
     x->attrs == y->attrs &&
     x->src == y->src &&
-    rte_is_filtered(x) == rte_is_filtered(y);
+    rte_is_filtered(x) == rte_is_filtered(y) &&
+    rte_is_damped(x) == rte_is_damped(y);
 }
 
-static inline int rte_is_ok(rte *e) { return e && !rte_is_filtered(e); }
-
+static inline int rte_is_ok(rte *e) { return e && !rte_is_filtered(e) && !rte_is_damped(e); }
 static void
 rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
 {
@@ -1383,7 +1383,7 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
   struct channel_limit *l = &c->rx_limit;
   if (l->action && !old && new && !c->in_table)
     {
-      u32 all_routes = stats->imp_routes + stats->filt_routes;
+      u32 all_routes = stats->imp_routes + stats->filt_routes + stats->damped_routes;
 
       if (all_routes >= l->limit)
 	channel_notify_limit(c, l, PLD_RX, all_routes);
@@ -1392,6 +1392,9 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
 	{
 	  /* In receive limit the situation is simple, old is NULL so
 	     we just free new and exit like nothing happened */
+
+	  if (c->damping && src)
+	    damping_refused(c, net->n.addr, src);
 
 	  stats->imp_updates_ignored++;
 	  rte_trace_in(D_FILTERS, c, new, "ignored [limit]");
@@ -1418,6 +1421,8 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
 	  stats->imp_updates_ignored++;
 	  rte_trace_in(D_FILTERS, c, new, "ignored [limit]");
 
+	  if (c->damping)
+	    damping_refused(c, net->n.addr, src);
 	  if (c->in_keep_filtered)
 	    new->flags |= REF_FILTERED;
 	  else
@@ -1447,9 +1452,17 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
  skip_stats1:
 
   if (new)
-    rte_is_filtered(new) ? stats->filt_routes++ : stats->imp_routes++;
+    {
+      if (rte_is_damped(new)) stats->damped_routes++;
+      else if (rte_is_filtered(new)) stats->filt_routes++;
+      else stats->imp_routes++;
+    }
   if (old)
-    rte_is_filtered(old) ? stats->filt_routes-- : stats->imp_routes--;
+    {
+      if (rte_is_damped(old)) stats->damped_routes--;
+      else if (rte_is_filtered(old)) stats->filt_routes--;
+      else stats->imp_routes--;
+    }
 
   if (table->config->sorted)
     {
@@ -1615,6 +1628,29 @@ rte_update_unlock(void)
     lp_flush(rte_update_pool);
 }
 
+/* A suppressed route becomes usable again without a new announcement */
+void
+rte_release_damped(struct channel *c, const net_addr *n, struct rte_src *src)
+{
+  net *nn = net_find(c->table, n);
+  if (!nn || ((c->channel_state != CS_UP) && (c->channel_state != CS_START)))
+    return;
+
+  rte_update_lock();
+  rte *old = rte_find(nn, src);
+  if (!rte_is_damped(old) || (old->sender != c))
+    {
+      rte_update_unlock();
+      return;
+    }
+
+  rte *released = rte_do_cow(old);
+  released->flags = old->flags & ~REF_DAMPED;
+  rte_trace_in(D_ROUTES, c, released, "reused [damping]");
+  rte_recalculate(c, nn, released, src);
+  rte_update_unlock();
+}
+
 /**
  * rte_update - enter a new update to a routing table
  * @table: table to be updated
@@ -1664,6 +1700,7 @@ rte_update2(struct channel *c, const net_addr *n, rte *new, struct rte_src *src)
   struct proto_stats *stats = &c->stats;
   const struct filter *filter = c->in_filter;
   struct mpls_fec *fec = NULL;
+  u64 fingerprint = 0;
   net *nn;
 
   ASSERT(c->channel_state == CS_UP);
@@ -1689,32 +1726,38 @@ rte_update2(struct channel *c, const net_addr *n, rte *new, struct rte_src *src)
 	  goto drop;
 	}
 
+      if (c->damping)
+	fingerprint = damping_fingerprint(new);
+
       if (filter == FILTER_REJECT)
 	{
 	  stats->imp_updates_filtered++;
 	  rte_trace_in(D_FILTERS, c, new, "filtered out");
 
-	  if (! c->in_keep_filtered)
-	    goto drop;
-
-	  /* new is a private copy, i could modify it */
 	  new->flags |= REF_FILTERED;
 	}
       else if (filter)
 	{
-	  int ff = !c->in_keep_filtered ? FF_DISCARD_REJECT : 0;
+	  int ff = (!c->in_keep_filtered && !c->damping) ? FF_DISCARD_REJECT : 0;
 	  int fr = verdict ?: f_run(filter, &new, rte_update_pool, ff);
 	  if (fr > F_ACCEPT)
 	  {
 	    stats->imp_updates_filtered++;
 	    rte_trace_in(D_FILTERS, c, new, "filtered out");
 
-	    if (! c->in_keep_filtered)
-	      goto drop;
-
 	    new->flags |= REF_FILTERED;
 	  }
 	}
+
+      if (c->damping)
+	{
+	  damping_import(c, new, fingerprint);
+	  if (rte_is_damped(new))
+	    rte_trace_in(D_ROUTES, c, new, "suppressed [damping]");
+	}
+
+      if (rte_is_filtered(new) && !c->in_keep_filtered)
+	goto drop;
 
       if (p->mpls_map)
         {
@@ -1737,6 +1780,9 @@ rte_update2(struct channel *c, const net_addr *n, rte *new, struct rte_src *src)
   else
     {
       stats->imp_withdraws_received++;
+
+      if (c->damping && src)
+	damping_withdraw(c, n, src);
 
       if (!(nn = net_find(c->table, n)) || !src)
 	{
@@ -1853,6 +1899,9 @@ rt_refresh_begin(rtable *t, struct channel *c)
 {
   if (c->debug & D_EVENTS)
     log(L_TRACE "%s.%s: Route refresh begin", c->proto->name, c->name);
+
+  /* All routes of the channel are announced again, possibly with other attributes */
+  damping_refresh(c);
 
   FIB_WALK(&t->fib, net, n)
     {
@@ -2886,13 +2935,16 @@ rt_next_hop_update_net(rtable *tab, net *n)
   new_best = NULL;
   for (k = &n->routes; e = *k; k = &e->next)
     {
+      if (!rte_is_ok(e))
+	continue;
+
       if (!new_best || rte_better(e, *new_best))
 	new_best = k;
     }
 
   /* Relink the new best route to the first position */
-  new = *new_best;
-  if (new != n->routes)
+  new = new_best ? *new_best : NULL;
+  if (new && (new != n->routes))
     {
       *new_best = new->next;
       new->next = n->routes;

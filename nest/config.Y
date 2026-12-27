@@ -13,6 +13,7 @@ CF_HDR
 #include "nest/password.h"
 #include "nest/cmds.h"
 #include "nest/mpls.h"
+#include "nest/damping.h"
 #include "lib/lists.h"
 #include "lib/mac.h"
 
@@ -28,6 +29,7 @@ static list *this_p_list;
 static struct password_item *this_p_item;
 static int password_id;
 static struct bfd_options *this_bfd_opts;
+static struct damping_config *this_damping;
 
 static void
 iface_patt_check(void)
@@ -128,6 +130,7 @@ CF_KEYWORDS(CHECK, LINK, HOST, PREFIX)
 CF_KEYWORDS(SORTED, TRIE, MIN, MAX, SETTLE, TIME, GC, THRESHOLD, PERIOD)
 CF_KEYWORDS(MPLS_LABEL, MPLS_POLICY, MPLS_CLASS)
 CF_KEYWORDS(ASPA_PROVIDERS)
+CF_KEYWORDS(DAMPED, SUPPRESS, REUSE, PENALTY, WITHDRAW, READVERTISE, CHANGE, HALF, LIFE)
 CF_KEYWORDS(EVPN_ESI)
 
 /* For r_args_channel */
@@ -160,6 +163,9 @@ CF_ENUM(T_ENUM_NET_EVPN_TYPE, NET_EVPN_, EAD, MAC, IMET, ES)
 %type <net_ptr> r_args_for
 %type <t> channel_sym
 %type <c> channel_arg
+%type <dc> damping_spec
+%type <d> damping_select damping_target
+%type <damping_interval> damping_time
 
 CF_GRAMMAR
 
@@ -311,6 +317,12 @@ channel_item_:
      this_channel->table = $2;
    }
  | IMPORT imexport { this_channel->in_filter = $2; }
+ | IMPORT DAMPING damping_spec {
+#ifndef CONFIG_DAMPING
+     cf_error("Damping is disabled");
+#endif
+     this_channel->damping = $3;
+   }
  | EXPORT imexport { this_channel->out_filter = $2; }
  | RECEIVE LIMIT limit_spec { this_channel->rx_limit = $3; }
  | IMPORT LIMIT limit_spec { this_channel->in_limit = $3; }
@@ -360,6 +372,38 @@ imexport:
  | where_filter
  | ALL { $$ = FILTER_ACCEPT; }
  | NONE { $$ = FILTER_REJECT; }
+ ;
+
+/* Route flap damping of the import side of a channel */
+
+damping_time:
+   expr { $$ = $1 S_; }
+ | expr_us { $$ = $1; }
+ ;
+
+damping_item:
+   HALF LIFE damping_time { this_damping->half_life = $3; }
+ | SUPPRESS expr { this_damping->suppress = $2; }
+ | REUSE expr { this_damping->reuse = $2; }
+ | MAX SUPPRESS TIME damping_time { this_damping->max_suppress_time = $4; }
+ | WITHDRAW PENALTY expr { this_damping->withdraw_penalty = $3; }
+ | READVERTISE PENALTY expr { this_damping->readvertise_penalty = $3; }
+ | CHANGE PENALTY expr { this_damping->change_penalty = $3; }
+ ;
+
+damping_spec:
+   bool { $$ = $1 ? damping_config_new() : NULL; }
+ | '{' {
+     this_damping = damping_config_new();
+   } damping_items '}' {
+     damping_config_check(this_damping);
+     $$ = this_damping;
+   }
+ ;
+
+damping_items:
+   /* empty */
+ | damping_items damping_item ';'
  ;
 
 limit_action:
@@ -645,6 +689,30 @@ CF_CLI(SHOW INTERFACES,,, [[Show network interfaces]])
 CF_CLI(SHOW INTERFACES SUMMARY,,, [[Show summary of network interfaces]])
 { if_show_summary(); } ;
 
+CF_CLI_HELP(SHOW DAMPING, ..., [[Show routes with a history of flaps]])
+CF_CLI(SHOW DAMPING, damping_select, [<protocol>[.<channel>]] [<prefix>], [[Show routes with a history of flaps]])
+{ damping_show($3); } ;
+
+CF_CLI(CLEAR DAMPING, damping_select, [<protocol>[.<channel>]] [<prefix>], [[Forget flaps and release suppressed routes]])
+{ damping_clear($3); } ;
+
+damping_select:
+   damping_target
+ | damping_target net_ { $$ = $1; $$.net = $2; }
+ ;
+
+damping_target:
+   /* empty */ { $$ = (struct damping_select) { .cli = this_cli }; }
+ | CF_SYM_KNOWN {
+     cf_assert_symbol($1, SYM_PROTO);
+     $$ = (struct damping_select) { .cli = this_cli, .proto = $1->proto->proto };
+     if (!$$.proto) cf_error("%s is not a protocol", $1->name);
+   }
+ | channel_arg {
+     $$ = (struct damping_select) { .cli = this_cli, .proto = $1->proto, .channel = $1 };
+   }
+ ;
+
 CF_CLI_HELP(SHOW ROUTE, ..., [[Show routing table]])
 CF_CLI(SHOW ROUTE, r_args, [[[<prefix>|for <prefix>|for <ip>|in <prefix>] [table <t>] [(import|export) table <p>.<c>] [filter <f>|where <cond>] [all] [primary] [filtered] [(export|preexport|noexport) <p>] [protocol <p>] [stats|count]]], [[Show routing table]])
 { rt_show($3); } ;
@@ -750,6 +818,10 @@ r_args:
  | r_args FILTERED {
      $$ = $1;
      $$->filtered = 1;
+   }
+ | r_args DAMPED {
+     $$ = $1;
+     $$->damped = 1;
    }
  | r_args export_mode symbol_known {
      cf_assert_symbol($3, SYM_PROTO);

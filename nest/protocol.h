@@ -141,6 +141,7 @@ struct proto_config {
 
 /* Protocol statistics */
 struct proto_stats {
+  u32 damped_routes;
   /* Import - from protocol to core */
   u32 imp_routes;		/* Number of routes successfully imported to the (adjacent) routing table */
   u32 filt_routes;		/* Number of routes rejected in import filter but kept in the routing table */
@@ -498,6 +499,7 @@ extern const struct channel_class channel_bgp;
 
 struct channel_config {
   node n;
+  struct damping_config *damping;
   const char *name;
   const struct channel_class *channel;
 
@@ -522,6 +524,7 @@ struct channel_config {
 
 struct channel {
   node n;				/* Node in proto->channels */
+  struct damping *damping;
   node table_node;			/* Node in table->channels */
 
   const char *name;			/* Channel name (may be NULL) */

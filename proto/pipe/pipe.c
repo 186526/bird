@@ -37,6 +37,7 @@
 #include "nest/protocol.h"
 #include "nest/route.h"
 #include "nest/cli.h"
+#include "nest/damping.h"
 #include "conf/conf.h"
 #include "filter/filter.h"
 #include "lib/string.h"
@@ -140,6 +141,7 @@ pipe_configure_channels(struct pipe_proto *p, struct pipe_config *cf)
 
   struct channel_config pri_cf = {
     .name = "pri",
+    .damping = cc->damping,
     .channel = cc->channel,
     .table = cc->table,
     .out_filter = cc->out_filter,
@@ -187,6 +189,8 @@ pipe_reconfigure(struct proto *P, struct proto_config *CF)
   struct pipe_proto *p = (void *) P;
   struct pipe_config *cf = (void *) CF;
 
+  if (p->pri->damping && !filter_same(proto_cf_main_channel(CF)->in_filter, p->sec->out_filter))
+    damping_refresh(p->pri);
   return pipe_configure_channels(p, cf);
 }
 
@@ -263,6 +267,7 @@ pipe_show_proto_info(struct proto *P)
   cli_msg(-1006, "    Import filter:  %s", filter_name(p->sec->out_filter));
   cli_msg(-1006, "    Export filter:  %s", filter_name(p->pri->out_filter));
 
+  damping_show_info(this_cli, p->pri);
   channel_show_limit(&p->pri->in_limit, "Import limit:");
   channel_show_limit(&p->sec->in_limit, "Export limit:");
 
