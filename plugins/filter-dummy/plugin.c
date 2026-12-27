@@ -13,6 +13,7 @@ eval(struct bird_fc_compiled *self, struct f_eval_ctx *ctx)
 {
   struct reference *ref = self->priv;
   uint32_t values[BIRD_FC_SLOTS] = {};
+  uint32_t locals[BIRD_FC_LOCALS] = {};
   for (unsigned pc = 0; pc < BIRD_FC_SLOTS; pc++)
   {
     struct bird_fc_insn op = ref->code[pc];
@@ -20,6 +21,11 @@ eval(struct bird_fc_compiled *self, struct f_eval_ctx *ctx)
     switch (op.op)
     {
     case FC_IMM: values[pc] = op.imm; break;
+    case FC_LOCAL: values[pc] = locals[op.imm]; break;
+    case FC_STORE: locals[op.imm] = left; break;
+    case FC_REPEAT: pc = op.imm - 1; break;
+    case FC_DIV_CONST: values[pc] = left / op.imm; break;
+    case FC_PAIR_ASN: values[pc] = left >> 16; break;
     case FC_READ: values[pc] = ref->host->helpers->read(ctx, op.imm); break;
     case FC_ADD: values[pc] = left + right; break;
     case FC_SUB: values[pc] = left - right; break;
@@ -70,6 +76,6 @@ compile(void *host, const struct f_opt_ir *ir, const char *path, struct bird_fc_
 }
 
 const struct bird_fc_plugin bird_fc_plugin_v1 = {
-  BIRD_FC_ABI_VERSION, sizeof(struct bird_fc_plugin), 0, "dummy", "1",
+  BIRD_FC_ABI_VERSION, sizeof(struct bird_fc_plugin), BIRD_FC_CAP_LOOPS, "dummy", "2",
   init, compile, NULL, shutdown_plugin
 };

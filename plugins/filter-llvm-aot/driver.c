@@ -16,6 +16,21 @@ valid_program(const struct f_opt_ir *ir)
     if (op.left >= ir->count || op.right >= ir->count) return 0;
     switch (op.op)
     {
+    case FC_STORE:
+      if (!defined[op.left] || op.imm >= BIRD_FC_LOCALS || pos + 1 == ir->count) return 0;
+      continue;
+    case FC_LOCAL:
+      if (op.imm >= BIRD_FC_LOCALS) return 0;
+      break;
+    case FC_REPEAT:
+      if (!op.imm || op.imm >= pos || ir->code[op.imm].op != FC_READ) return 0;
+      continue;
+    case FC_DIV_CONST:
+      if (!op.imm || !defined[op.left]) return 0;
+      break;
+    case FC_PAIR_ASN:
+      if (!defined[op.left]) return 0;
+      break;
     case FC_STEP:
     case FC_RETURN:
       continue;

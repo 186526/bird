@@ -10,6 +10,7 @@ struct f_eval_ctx {
   const struct fc_program *program;
   u64 *ir_steps;
   struct ea_list *edited;
+  uint iterator_pos, iterator_value;
 #ifdef CONFIG_FAST_HELPERS
   struct f_path_cache path;
 #endif

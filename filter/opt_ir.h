@@ -33,7 +33,11 @@ struct fc_program {
   uint32_t edit_count;
   uint32_t resume_pc;
   int pure;
+  int loops;
 };
+
+enum fc_iterator_read { FC_NEXT_PATH = 115, FC_NEXT_PAIR, FC_ITER_VALUE };
+uint32_t fc_lower_loop(const struct f_line *, struct bird_fc_insn *);
 
 struct fc_program *fc_lower(struct config *, struct filter *);
 void fc_digest(const struct fc_program *, const char *version, const char *opts, char hex[65]);

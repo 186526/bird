@@ -1,4 +1,4 @@
-/* Lower side-effect-free filter expressions to typed, forward-only code.
+/* Lower filter expressions to typed code.
  * A continuation may start only at an empty stack and with no live locals. */
 #include "nest/bird.h"
 #include "nest/route.h"
@@ -509,7 +509,16 @@ fc_lower(struct config *cfg, struct filter *filter)
   struct builder b = {};
   struct fc_program result = { .root = filter->root, .pure = 1 };
   if (!lower(&b, &result))
+  {
+#ifdef CONFIG_FILTER_IR_OPT
+    b = (struct builder) {};
+    b.count = fc_lower_loop(filter->root, b.code);
+    if (!b.count) return NULL;
+    result = (struct fc_program) { .root = filter->root, .pure = 1, .loops = 1 };
+#else
     return NULL;
+#endif
+  }
 
   struct fc_program *program = lp_alloc(cfg->mem, sizeof(*program));
   struct bird_fc_insn *code = lp_alloc(cfg->mem, b.count * sizeof(*code));
@@ -610,6 +619,7 @@ fc_read(struct f_eval_ctx *ctx, uint32_t id)
   {
   case READ_LENGTH: return net_pxlen(ctx->route->net->n.addr);
   case READ_CASE: return case_value(ctx, id);
+  case FC_ITER_VALUE: return ctx->iterator_value;
   case APPLY_EDIT:
     fc_apply_edit(ctx, ctx->program->edits + (id >> 8));
     return 0;
@@ -628,6 +638,15 @@ fc_read(struct f_eval_ctx *ctx, uint32_t id)
   const adata *data = attr ? attr->u.ptr : &null_adata;
   switch (kind)
   {
+  case FC_NEXT_PAIR:
+  case FC_NEXT_PATH:
+  {
+    int more = kind == FC_NEXT_PAIR ?
+      int_set_walk(data, &ctx->iterator_pos, &ctx->iterator_value) :
+      as_path_walk(data, &ctx->iterator_pos, &ctx->iterator_value);
+    if (!more) ctx->iterator_pos = 0;
+    return more;
+  }
   case READ_CLIST_LEN: return int_set_get_size(data);
   case READ_ECLIST_LEN: return ec_set_get_size(data);
   case READ_LCLIST_LEN: return lc_set_get_size(data);
@@ -653,7 +672,7 @@ uint32_t
 fc_interpret(struct f_eval_ctx *ctx)
 {
   const struct f_opt_ir *ir = &ctx->program->ir;
-  uint values[BIRD_FC_SLOTS];
+  uint values[BIRD_FC_SLOTS], locals[BIRD_FC_LOCALS];
   for (uint pc = 0; pc < ir->count; pc++)
   {
     if (ctx->ir_steps) (*ctx->ir_steps)++;
@@ -661,6 +680,11 @@ fc_interpret(struct f_eval_ctx *ctx)
     switch (op.op)
     {
     case FC_IMM: values[pc] = op.imm; break;
+    case FC_LOCAL: values[pc] = locals[op.imm]; break;
+    case FC_STORE: locals[op.imm] = values[op.left]; break;
+    case FC_REPEAT: pc = op.imm - 1; break;
+    case FC_DIV_CONST: values[pc] = values[op.left] / op.imm; break;
+    case FC_PAIR_ASN: values[pc] = values[op.left] >> 16; break;
     case FC_READ: values[pc] = fc_read(ctx, op.imm); break;
     case FC_BRANCH: pc = (values[op.left] ? op.imm : op.right) - 1; break;
     case FC_RETURN: return op.imm;

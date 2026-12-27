@@ -230,7 +230,8 @@ fc_commit(struct config *cfg)
     f->program = fc_lower(cfg, f);
     if (!f->program) { state->skipped++; continue; }
     f->program->owner = state;
-    if (state->plugin) prepare_program(cfg, f->program, opts);
+    if (state->plugin && (!f->program->loops || (state->plugin->capabilities & BIRD_FC_CAP_LOOPS)))
+      prepare_program(cfg, f->program, opts);
   }
 }
 

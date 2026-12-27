@@ -19,8 +19,15 @@
  * returns its final verdict. Other arithmetic is unsigned, modulo 2^32. */
 enum bird_fc_opcode {
   FC_IMM, FC_READ, FC_ADD, FC_SUB, FC_MUL, FC_EQ, FC_NE, FC_LT, FC_LE,
-  FC_NOT, FC_BRANCH, FC_RETURN, FC_STEP, FC_COPY
+  FC_NOT, FC_BRANCH, FC_RETURN, FC_STEP, FC_COPY,
+  FC_LOCAL, FC_STORE, FC_REPEAT, FC_DIV_CONST, FC_PAIR_ASN
 };
+
+/* FC_LOCAL reads local[imm], FC_STORE assigns left to local[imm].
+ * FC_REPEAT returns to an advancing iterator read at imm. FC_DIV_CONST
+ * divides left by nonzero imm. FC_PAIR_ASN returns left >> 16. */
+#define BIRD_FC_LOCALS 16u
+#define BIRD_FC_CAP_LOOPS 8u
 
 struct bird_fc_insn {
   uint32_t op, left, right, imm;

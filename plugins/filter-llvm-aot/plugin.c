@@ -61,9 +61,9 @@ eval(struct bird_fc_compiled *self, struct f_eval_ctx *ctx)
 {
   struct artifact *obj = self->priv;
   uint32_t result = obj->eval(ctx, obj->host->helpers->read, obj->host->fallback_step);
-  if (result >> 16)
-    obj->host->helpers->account_native(ctx, result >> 16);
-  return result & 0xffff;
+  if (result >> 8)
+    obj->host->helpers->account_native(ctx, result >> 8);
+  return result & 0xff;
 }
 
 static size_t
@@ -73,13 +73,13 @@ batch(struct bird_fc_compiled *self, struct f_eval_ctx *const *contexts, size_t 
   if (!count || count > BIRD_FC_WIDTH) return 0;
   obj->batch(contexts, count, out, obj->host->helpers->read,
              obj->host->fallback_step, obj->host->helpers->prefetch);
-  if (out[0] >> 16)
+  if (out[0] >> 8)
   {
     uint32_t total = 0;
     for (size_t pos = 0; pos < count; pos++)
     {
-      total += out[pos] >> 16;
-      out[pos] &= 0xffff;
+      total += out[pos] >> 8;
+      out[pos] &= 0xff;
     }
     obj->host->helpers->account_native(contexts[0], total);
   }
@@ -215,7 +215,8 @@ init(const struct bird_fc_host_api *host, const char *options)
 }
 
 const struct bird_fc_plugin bird_fc_plugin_v1 = {
-  BIRD_FC_ABI_VERSION, sizeof(struct bird_fc_plugin), BIRD_FC_CAP_AOT | BIRD_FC_CAP_BATCH_CORO,
-  "llvm-aot", "1.1-" LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
+  BIRD_FC_ABI_VERSION, sizeof(struct bird_fc_plugin),
+  BIRD_FC_CAP_AOT | BIRD_FC_CAP_BATCH_CORO | BIRD_FC_CAP_LOOPS,
+  "llvm-aot", "1.2-" LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
   init, compile, load, free
 };

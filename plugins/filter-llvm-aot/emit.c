@@ -56,7 +56,7 @@ emit_result(struct emitter *gen, LLVMValueRef result)
   if (gen->steps)
   {
     LLVMValueRef steps = LLVMBuildLoad2(gen->builder, gen->word, gen->steps, "count");
-    LLVMValueRef high = LLVMBuildShl(gen->builder, steps, word(gen, 16), "high");
+    LLVMValueRef high = LLVMBuildShl(gen->builder, steps, word(gen, 8), "high");
     result = LLVMBuildOr(gen->builder, high, result, "profiled");
   }
   LLVMBuildRet(gen->builder, result);
@@ -68,9 +68,17 @@ emit_scalar(struct emitter *gen)
   LLVMBuilderRef builder = gen->builder;
   LLVMValueRef eval = gen->eval;
   LLVMValueRef values[BIRD_FC_SLOTS] = {};
+  LLVMValueRef locals[BIRD_FC_LOCALS] = {};
   LLVMBasicBlockRef labels[BIRD_FC_SLOTS] = {};
   for (unsigned pc = 0; pc < gen->ir->count; pc++)
     labels[pc] = block(gen, eval, "op");
+  LLVMPositionBuilderAtEnd(builder, labels[0]);
+  for (unsigned pc = 0; pc < gen->ir->count; pc++)
+  {
+    struct bird_fc_insn op = gen->ir->code[pc];
+    if ((op.op == FC_LOCAL || op.op == FC_STORE) && !locals[op.imm])
+      locals[op.imm] = LLVMBuildAlloca(builder, gen->word, "local");
+  }
   if (getenv("BIRD_FC_PROFILE"))
   {
     LLVMPositionBuilderAtEnd(builder, labels[0]);
@@ -91,6 +99,13 @@ emit_scalar(struct emitter *gen)
     switch (op.op)
     {
     case FC_IMM: values[pc] = args[1]; break;
+    case FC_LOCAL: values[pc] = LLVMBuildLoad2(builder, gen->word, locals[op.imm], "var"); break;
+    case FC_STORE: LLVMBuildStore(builder, left, locals[op.imm]); break;
+    case FC_DIV_CONST: values[pc] = LLVMBuildUDiv(builder, left, args[1], "quotient"); break;
+    case FC_PAIR_ASN: values[pc] = LLVMBuildLShr(builder, left, word(gen, 16), "asn"); break;
+    case FC_REPEAT:
+      LLVMBuildBr(builder, labels[op.imm]);
+      continue;
     case FC_COPY: values[pc] = left; break;
     case FC_READ:
       values[pc] = LLVMBuildCall2(builder, gen->read_type, LLVMGetParam(eval, 1), args, 2, "read");
