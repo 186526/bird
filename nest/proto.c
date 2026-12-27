@@ -1518,6 +1518,8 @@ proto_rethink_goal(struct proto *p)
     p->cf->proto = NULL;
     config_del_obstacle(p->cf->global);
     proto_remove_channels(p);
+    if (p->main_source)
+      rt_unlock_source(p->main_source);
     rem_node(&p->n);
     rfree(p->event);
     mb_free(p->message);
@@ -2006,7 +2008,13 @@ proto_do_stop(struct proto *p)
   p->do_stop = 1;
   ev_schedule(p->event);
 
-  if (p->main_source)
+  /* ADD-PATH uses global_id. A static protocol can be disabled and enabled
+   * without changing the identity of its configured routes. */
+  if (p->main_source
+#ifdef CONFIG_BGP_REORDERING
+      && p->proto->class != PROTOCOL_STATIC
+#endif
+     )
   {
     rt_unlock_source(p->main_source);
     p->main_source = NULL;
