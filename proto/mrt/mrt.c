@@ -240,7 +240,18 @@ mrt_next_table_(rtable *tab, rtable *tab_ptr, const char *pattern)
 static rtable *
 mrt_next_table(struct mrt_table_dump_state *s)
 {
-  rtable *tab = mrt_next_table_(s->table, s->table_ptr, s->table_expr);
+  rtable *tab = NULL;
+  if (s->table_ptr || s->table_expr)
+    tab = mrt_next_table_(s->table, s->table_ptr, s->table_expr);
+  else
+  {
+    struct rtable_config *ip4 = s->config->def_tables[NET_IP4];
+    struct rtable_config *ip6 = s->config->def_tables[NET_IP6];
+    if (!s->table && ip4)
+      tab = ip4->table;
+    else if (ip6 && (!s->table || s->table->addr_type == NET_IP4))
+      tab = ip6->table;
+  }
 
   if (s->table)
     rt_unlock_table(s->table);
@@ -839,9 +850,6 @@ void
 mrt_check_config(struct proto_config *CF)
 {
   struct mrt_config *cf = (void *) CF;
-
-  if (!cf->table_expr && !cf->table_cf)
-    cf_error("Table not specified");
 
   if (!cf->filename)
     cf_error("File not specified");
