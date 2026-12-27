@@ -33,6 +33,7 @@
 
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/types.h>
 #include <netinet/in.h>
 #include <netdb.h>
@@ -304,6 +305,19 @@ bmp_schedule_tx_packet(struct bmp_proto *p, buffer *msg)
 
   ASSERT(p->started);
 
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+  /* Reserve an entire message before copying its first byte. An overflow
+   * requires a reconnect even if the socket becomes writable meanwhile. */
+  if (ev_active(p->tx_overflow_event))
+    return;
+  size_t space = p->tx_last ? bmp_tx_remains(p->tx_last) : 0;
+  if (p->tx_pending_count < p->tx_pending_limit)
+    space += (size_t) (p->tx_pending_limit - p->tx_pending_count) *
+      (page_size - sizeof(struct bmp_tx_buffer));
+  if (size > space)
+    return ev_schedule(p->tx_overflow_event);
+#endif
+
   while (size)
   {
     if (!p->tx_last || !bmp_tx_remains(p->tx_last))
@@ -358,18 +372,74 @@ bmp_tx_buffer_free(struct bmp_proto *p, struct bmp_tx_buffer *btb)
   free_page(btb);
 }
 
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+/* A short write leaves at most one partially sent page. Hand the remainder
+ * back to sk_send(), which owns the page until its tx hook completes. */
+static uint
+bmp_send_pages(struct bmp_proto *p)
+{
+  struct iovec pages[16];
+  uint count = 0;
+  for (struct bmp_tx_buffer *page = p->tx_pending; page && count < ARRAY_SIZE(pages); page = page->next)
+    pages[count++] = (struct iovec) { page->data, page->pos - page->data };
+
+  ssize_t written = writev(p->sk->fd, pages, count);
+  if (written <= 0)
+    return 0;
+  p->tx_sent += written;
+  p->tx_sent_total += written;
+  uint sent = 0;
+  while (written)
+  {
+    struct bmp_tx_buffer *page = p->tx_pending;
+    ssize_t bytes = page->pos - page->data;
+    if (written < bytes)
+    {
+      memmove(page->data, page->data + written, bytes - written);
+      page->pos -= written;
+      break;
+    }
+    written -= bytes;
+    p->tx_pending = page->next;
+    p->tx_pending_count--;
+    bmp_tx_buffer_free(p, page);
+    sent++;
+  }
+  return sent;
+}
+#endif
+
 static void
 bmp_fire_tx(void *p_)
 {
   struct bmp_proto *p = p_;
 
-  if (!p->started)
+  if (!p->started || ev_active(p->tx_overflow_event))
     return;
 
   int cnt = 0;
+#ifdef CONFIG_CLI_SCHEDULING
+  btime deadline = current_time_now() + 5 MS_;
+#endif
   for (struct bmp_tx_buffer *btb; btb = p->tx_pending; )
   {
     ASSERT_DIE(!p->sk->tbuf);
+
+#ifdef CONFIG_CLI_SCHEDULING
+    if (cnt >= 256 || (cnt && current_time_now() >= deadline))
+      return ev_schedule(p->tx_ev);
+#endif
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+    if (btb->next)
+    {
+      uint sent = bmp_send_pages(p);
+      if (sent)
+      {
+        cnt += sent;
+        continue;
+      }
+    }
+#endif
 
     p->sk->tbuf = btb->data;
     u64 sz = btb->pos - btb->data;
@@ -389,7 +459,7 @@ bmp_fire_tx(void *p_)
     p->sk->tbuf = NULL;
     bmp_tx_buffer_free(p, btb);
 
-    if (cnt++ > 1024)
+    if (++cnt >= 1024)
     {
       if (!ev_active(p->tx_ev))
 	ev_schedule(p->tx_ev);
@@ -980,6 +1050,11 @@ bmp_peer_down(const struct bgp_proto *bgp,
 static void
 bmp_send_termination_msg(struct bmp_proto *p, enum bmp_term_reason reason)
 {
+  /* Dropping the rest of an outstanding page would splice the termination
+   * header into an incomplete monitoring message. Close the socket instead. */
+  if (p->sk->tbuf || p->tx_pending)
+    return;
+
   buffer stream = bmp_default_buffer(p);
 
   bmp_put_common_hdr(&stream, BMP_TERM_MSG, 0);
@@ -989,13 +1064,11 @@ bmp_send_termination_msg(struct bmp_proto *p, enum bmp_term_reason reason)
   bmp_put_u16(&stream, reason);
   bmp_fix_common_hdr(&stream);
 
-  if (p->sk->tbuf)
-    bmp_tx_buffer_free(p, SKIP_BACK(struct bmp_tx_buffer, data, p->sk->tbuf));
-
-  p->sk->tbuf = stream.start;
-  if (sk_send(p->sk, stream.pos - stream.start) < 0)
+  /* The socket is closed immediately after this best-effort message. Its
+   * error hook owns only TX pages and cannot take ownership of msgbuf. */
+  ssize_t length = stream.pos - stream.start;
+  if (write(p->sk->fd, stream.start, length) != length)
     log(L_WARN "%s: Cannot send BMP termination message", p->p.name);
-  p->sk->tbuf = NULL;
 }
 
 int
@@ -1198,8 +1271,10 @@ static void
 bmp_tx_overflow(void *_p)
 {
   struct bmp_proto *p = _p;
+#ifndef CONFIG_MEMORY_OPTIMIZATIONS
   if (p->tx_pending_count < p->tx_pending_limit)
     return;
+#endif
 
   p->sock_err = 0;
 
@@ -1230,6 +1305,8 @@ bmp_connection_retry(timer *t)
 static void
 bmp_close_socket(struct bmp_proto *p)
 {
+  ev_postpone(p->tx_ev);
+  ev_postpone(p->tx_overflow_event);
   if (p->sk && p->sk->tbuf)
     bmp_tx_buffer_free(p, SKIP_BACK(struct bmp_tx_buffer, data, p->sk->tbuf));
 
