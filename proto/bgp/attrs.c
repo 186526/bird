@@ -1846,8 +1846,9 @@ bgp_encode_bucket(struct bgp_write_state *s, struct bgp_bucket *bucket, byte *bu
 #define BGP_ORIGIN_SLOTS 256
 struct bgp_origin_slot {
   rta *attrs;
-  struct rte_src *source;
   struct bgp_bucket *bucket;
+  u32 source_id;
+  byte from_bgp;
   btime generation;
   uint interface;
 };
@@ -1865,7 +1866,6 @@ bgp_forget_origin(struct bgp_origin_slot *slot)
     return;
 
   slot->bucket->origin_slot = 0;
-  rt_unlock_source(slot->source);
   rta_free(slot->attrs);
   *slot = (struct bgp_origin_slot) {};
 }
@@ -2394,7 +2394,9 @@ bgp_origin_lookup(struct bgp_proto *peer, struct bgp_channel *channel, rte *rout
   struct bgp_origin_slot *slot = &channel->origins[attrs->hash_key % BGP_ORIGIN_SLOTS];
   struct iface *link = peer->neigh ? peer->neigh->iface : NULL;
   uint interface = link ? link->index : 0;
-  if ((slot->attrs != attrs) || (slot->source != route->src) ||
+  if ((slot->attrs != attrs) || (slot->source_id != route->src->global_id) ||
+      (slot->from_bgp != (source->proto == &proto_bgp)) ||
+      (slot->bucket && EMPTY_LIST(slot->bucket->prefixes)) ||
       (slot->generation != source->last_state_change) || (slot->interface != interface))
   {
     bgp_forget_origin(slot);
@@ -2412,8 +2414,11 @@ bgp_origin_bind(struct bgp_channel *channel, struct bgp_origin_slot *slot,
   if (bucket->origin_slot)
     bgp_forget_origin(&channel->origins[bucket->origin_slot - 1]);
 
-  rt_lock_source(route->src);
-  slot->source = route->src;
+  /* The source may be pruned before the send queue drains. Only record
+   * values. Even after ID reuse, eligible exports of the same source class
+   * depend only on the pinned attributes and the destination channel. */
+  slot->source_id = route->src->global_id;
+  slot->from_bgp = route->src->proto->proto == &proto_bgp;
   slot->attrs = rta_clone(route->attrs);
   slot->bucket = bucket;
   bucket->origin_slot = 1 + (slot - channel->origins);
@@ -2423,7 +2428,7 @@ static inline struct bgp_bucket *
 bgp_origin_hit(struct bgp_proto *peer UNUSED, struct bgp_channel *channel, rte *route UNUSED,
                struct bgp_origin_slot *slot)
 {
-  if (!slot || !slot->bucket || EMPTY_LIST(slot->bucket->prefixes))
+  if (!slot || !slot->bucket)
     return NULL;
 
 #ifdef DEBUGGING
