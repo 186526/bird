@@ -21,6 +21,7 @@
 
 #include "nest/bird.h"
 #include "lib/event.h"
+#include "lib/timer.h"
 
 event_list global_event_list;
 event_list global_work_list;
@@ -191,6 +192,9 @@ ev_run_list_limited(event_list *l, uint limit)
       ev_run(e);
       tmp_flush();
       limit--;
+      /* Defer the rest of the work list without changing its FIFO order. */
+      if ((l == &global_work_list) && (current_time_now() >= current_time() + 2 MS_))
+	break;
     }
 
   if (!EMPTY_LIST(tmp_list))
