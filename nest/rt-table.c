@@ -110,6 +110,7 @@
 #include "filter/data.h"
 #include "nest/roa-index.h"
 #include "nest/path-index.h"
+#include "nest/rt-prefetch.h"
 #include "lib/hash.h"
 #include "lib/alloca.h"
 #include "lib/flowspec.h"
@@ -130,7 +131,6 @@ static void rt_notify_hostcache(rtable *tab, net *net);
 static void rt_update_hostcache(rtable *tab);
 static void rt_next_hop_update(rtable *tab);
 static inline void rt_prune_table(rtable *tab);
-static uint rt_feed_prefetch(struct fib *fib, net *first, uint start);
 static inline void rt_schedule_notify(rtable *tab);
 static void rt_flowspec_notify(rtable *tab, net *net);
 static void rt_kick_prune_timer(rtable *tab);
@@ -3250,42 +3250,6 @@ rt_flush_feed(struct channel *channel, struct reload_batch *batch)
   batch->count = 0;
 }
 
-#ifndef RT_FEED_PREFETCH
-#define RT_FEED_PREFETCH 8
-#endif
-
-/* Only prefetch during this call. Notifications can change the table. */
-static uint
-rt_feed_prefetch(struct fib *fib, net *first, uint start)
-{
-  rte *routes[RT_FEED_PREFETCH];
-  uint count = 0;
-  uint end = MIN(start + ARRAY_SIZE(routes), fib->hash_size);
-
-  for (uint pos = start + 1; pos < end; pos++)
-    __builtin_prefetch(fib->hash_table[pos]);
-
-  for (uint pos = start; (pos < end) && (count < ARRAY_SIZE(routes)); pos++)
-  {
-    struct fib_node *node = (pos == start) ? &first->n : fib->hash_table[pos];
-    for (; node && (count < ARRAY_SIZE(routes)); node = node->next)
-    {
-      net *network = fib_node_to_user(fib, node);
-      routes[count++] = network->routes;
-      __builtin_prefetch(network->routes);
-    }
-  }
-
-  for (uint pos = 0; pos < count; pos++)
-    if (routes[pos])
-      __builtin_prefetch(routes[pos]->attrs);
-
-  for (uint pos = 0; pos < count; pos++)
-    if (routes[pos])
-      __builtin_prefetch(routes[pos]->attrs->eattrs);
-
-  return count;
-}
 
 /**
  * rt_feed_channel - advertise all routes to a channel
