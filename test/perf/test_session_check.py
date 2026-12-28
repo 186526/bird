@@ -1,8 +1,10 @@
 """Offline tests of the active BGP clients used with bgp_sessions."""
+from pathlib import Path
 import struct
+from tempfile import TemporaryDirectory
 import unittest
 
-from session_check import decode, digest
+from session_check import check_stderr, decode, digest
 
 
 def frame(kind, body):
@@ -21,6 +23,17 @@ END = frame(5, bytes.fromhex("0001 02 01"))
 
 
 class SessionCheckTest(unittest.TestCase):
+    def test_sanitizer_diagnostics_survive_daemon_shutdown(self):
+        with TemporaryDirectory(prefix="receiver-") as folder:
+            stderr = Path(folder) / "stderr"
+            stderr.write_text("Daemon stopped normally.\n")
+            check_stderr(stderr)
+            for marker in ("AddressSanitizer", "LeakSanitizer", "runtime error:", "ThreadSanitizer"):
+                with self.subTest(marker=marker):
+                    stderr.write_text(f"test.c:7: {marker} diagnostic\n")
+                    with self.assertRaisesRegex(RuntimeError, "test.c:7"):
+                        check_stderr(stderr)
+
     def test_timestamp_follows_last_complete_update(self):
         message = announce(FIRST + SECOND)
         chunks = [(0.1, BEGIN + message[:-2]), (0.2, message[-2:]), (0.3, END)]

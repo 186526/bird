@@ -14,6 +14,7 @@ from pathlib import Path
 import selectors
 import socket
 import struct
+import subprocess
 import sys
 import time
 
@@ -44,7 +45,8 @@ class ClientAddresses:
     """Give the replay lab the active clients' addresses from bgp_sessions."""
     ipv6 = False
 
-    def __init__(self, suite, sessions):
+    def __init__(self, suite, sessions, server):
+        self.server = server
         self.suite = suite
         self.sessions = sessions
 
@@ -70,10 +72,42 @@ def announce_customer(peer, index, replay):
     peer.sendall(replay.Family(False).announce(attrs, hop, replay.nlri(customer(index))))
 
 
-def connect_all(stack, selector, clients, replay, server):
+def link_neighbors(clients, server):
+    """Both veth ends exist only inside the network namespaces of this lab."""
+    interface = json.loads(subprocess.check_output(
+        ["ip", "-j", "link", "show", "dev", "clients"], timeout=5))[0]
+    target = json.loads(server.ip("-j", "link", "show", "dev", "server"))[0]
+    # A route server sees hundreds of addresses on one veth. Don't make
+    # TCP connection setup depend on kernel ARP cache pressure.
+    subprocess.run(["ip", "neigh", "replace", clients.address(0), "lladdr",
+                    target["address"], "nud", "permanent", "dev", "clients"],
+                   check=True, timeout=5)
+    lines = (f'neigh replace {clients.address(index)} lladdr {interface["address"]} '
+             'nud permanent dev server\n' for index in range(1, clients.sessions + 1))
+    subprocess.run(["ip", "-n", server.ns, "-batch", "-"], input="".join(lines),
+                   text=True, check=True, timeout=15)
+
+
+def connect_peer(source, server):
+    target = ("10.0.0.1", 179)
+    try:
+        return socket.create_connection(target, 10, (source, 0))
+    except TimeoutError:
+        if server.proc.poll() is not None:
+            raise
+        print(f"{source}: TCP connect timed out before OPEN, retrying once", file=sys.stderr)
+    try:
+        return socket.create_connection(target, 10, (source, 0))
+    except TimeoutError as error:
+        neighbor = server.ip("neigh", "show", source, "dev", "server")
+        raise TimeoutError(f"TCP connect from {source} failed, neighbor={neighbor}") from error
+
+
+def connect_all(stack, selector, clients, replay):
+    server = clients.server
     for index in range(clients.sessions):
         source = clients.address(index + 1)
-        peer = stack.enter_context(socket.create_connection(("10.0.0.1", 179), 10, (source, 0)))
+        peer = stack.enter_context(connect_peer(source, server))
         open_session(peer, index, replay)
         selector.register(peer, selectors.EVENT_READ, index)
         # Stay below the reference daemon's eight pending accepts. The
@@ -220,8 +254,9 @@ class Checker:
 def exercise(args, server, suite, replay):
     nets = suite.networks(args.routes)
     checker = Checker(replay, args, nets)
-    clients = ClientAddresses(suite, args.sessions)
+    clients = ClientAddresses(suite, args.sessions, server)
     replay.lab_link(server, clients, args.sessions)
+    link_neighbors(clients, server)
     server.start("new", suite.server_config(args.sessions, nets))
 
     def ready():
@@ -233,8 +268,8 @@ def exercise(args, server, suite, replay):
     commands = {"announce": "enable own", "refresh": refresh, "withdraw": "disable own"}
     with ExitStack() as stack:
         selector = stack.enter_context(selectors.DefaultSelector())
+        connect_all(stack, selector, clients, replay)
         begin = time.monotonic()
-        connect_all(stack, selector, clients, replay, server)
         # Let each peer finish its initial table feed before any customer
         # announcement. Otherwise a concurrent feed may repeat advertisements.
         for handshake in receive(selector, begin):
@@ -258,6 +293,16 @@ def exercise(args, server, suite, replay):
     return phases, reuse
 
 
+def check_stderr(stderr):
+    if not stderr.exists():
+        return
+    diagnostics = stderr.read_text(errors="replace")
+    issue = re.search(r"(?:Address|Leak|Memory|Thread|UndefinedBehavior)Sanitizer|runtime error:", diagnostics)
+    if issue:
+        start = diagnostics.rfind("\n", 0, issue.start()) + 1
+        raise RuntimeError(f"daemon sanitizer report:\n{diagnostics[start:start + 4096]}")
+
+
 def main():
     args = arguments()
     sys.path.insert(0, str(args.suite.resolve()))
@@ -266,11 +311,12 @@ def main():
     import netlab
 
     netlab.enter_namespace()
-    lab = netlab.Lab({"new": str(args.new.resolve())})
-    try:
-        phases, reuse = exercise(args, lab.node("dut"), bgp_sessions, bgp_replay)
-    finally:
-        lab.close()
+    with ExitStack() as cleanup:
+        lab = netlab.Lab({"new": str(args.new.resolve())})
+        server = lab.node("dut")
+        cleanup.callback(check_stderr, Path(server.path("stderr")))
+        cleanup.callback(lab.close)
+        phases, reuse = exercise(args, server, bgp_sessions, bgp_replay)
     report = dict(binary=str(args.new), sessions=args.sessions, routes=args.routes, phases=phases, reuse=reuse)
     args.out.parent.mkdir(exist_ok=True, parents=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
