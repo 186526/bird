@@ -3317,7 +3317,8 @@ rt_feed_channel(struct channel *c)
 	  return 0;
 	}
 
-      if (!warm && (c->table->fib.entries >= 4096) && (c->ra_mode == RA_OPTIMAL))
+      if (!warm && (c->table->fib.entries >= 4096) &&
+          ((c->ra_mode == RA_OPTIMAL) || (c->ra_mode == RA_ANY)))
         /* FIB_ITERATE_START advances hpos_ locally. fit->hash stays at
          * the first slot of this step until the iterator is saved again. */
         warm = rt_feed_prefetch(&c->table->fib, n, hpos_);
