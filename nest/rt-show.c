@@ -305,6 +305,22 @@ rt_show_batch(struct cli *c, struct rt_show_data *d, rte **routes, uint count)
 {
   uint results[BIRD_FC_WIDTH];
   uint done = fc_batch(d->filter, routes, count, results);
+  /* Only single, valid routes reach this batch. A completed pure
+   * predicate needs no temporary route, formatting or pool flush. */
+  if ((done == count) && (d->stats == 2) && !d->filtered && !d->damped &&
+      !d->show_protocol && !d->tab->export_channel && !d->resume_net)
+  {
+    uint accepted = 0;
+    for (uint pos = 0; pos < count; pos++)
+      accepted += results[pos] == F_ACCEPT;
+    d->examined += count;
+    d->rt_counter += count;
+    d->net_counter += count;
+    d->show_counter += accepted;
+    if (d->remaining)
+      d->remaining -= accepted;
+    return;
+  }
   for (uint pos = 0; pos < count; pos++)
     rt_show_net(c, routes[pos]->net, d, pos < done ? results[pos] : BIRD_FC_CONTINUE);
 }
