@@ -1063,12 +1063,13 @@ sk_set_tbsize(sock *s, uint val)
   if (s->tbsize == val)
     return;
 
-  byte *old_tbuf = s->tbuf;
+  uint queued = s->tbuf ? s->tpos - s->tbuf : 0;
+  uint sent = s->tbuf ? s->ttx - s->tbuf : 0;
 
   s->tbsize = val;
   s->tbuf = s->tbuf_alloc = xrealloc(s->tbuf_alloc, val);
-  s->tpos = s->tbuf + (s->tpos - old_tbuf);
-  s->ttx  = s->tbuf + (s->ttx  - old_tbuf);
+  s->tpos = s->tbuf + queued;
+  s->ttx  = s->tbuf + sent;
 }
 
 void
