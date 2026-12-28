@@ -1738,6 +1738,64 @@ bgp_encode_nlri_ip4(struct bgp_write_state *s, struct bgp_bucket *buck, byte *bu
 
 /* Peek only plain IP NLRIs. Leave malformed input at the original decoder
  * so its error reporting and the order of earlier updates stay intact. */
+static inline uint
+bgp_peek_ip(net_addr_union *network, const byte *data, uint available, int ipv4)
+{
+  uint bits = data[0], bytes = (bits + 7) / 8;
+  if (bits > (ipv4 ? 32u : 128u) || bytes >= available) return 0;
+  if (ipv4)
+  {
+    ip4_addr ip = IP4_NONE;
+    memcpy(&ip, data + 1, bytes);
+    network->ip4 = NET_ADDR_IP4(ip4_ntoh(ip), bits);
+    net_normalize_ip4(&network->ip4);
+  }
+  else
+  {
+    ip6_addr ip = IP6_NONE;
+    memcpy(&ip, data + 1, bytes);
+    network->ip6 = NET_ADDR_IP6(ip6_ntoh(ip), bits);
+    net_normalize_ip6(&network->ip6);
+  }
+  return bytes + 1;
+}
+
+/* Do not retain a FIB pointer across an update. An earlier withdrawal
+ * may delete a route, resize the table or change the next best path. */
+static uint
+bgp_withdraw_batch(struct bgp_parse_state *state, const byte *data, uint length)
+{
+  struct channel *channel = &state->channel->c;
+  struct fib *table = &channel->table->fib;
+  if (length < 8 || table->entries < 4096) return 0;
+
+  net_addr_union networks[CONFIG_FILTER_BATCH_WIDTH];
+  uint slots[CONFIG_FILTER_BATCH_WIDTH];
+  uint count = 0, used = 0;
+  int ipv4 = channel->net_type == NET_IP4;
+  while (used < length && count < ARRAY_SIZE(networks))
+  {
+    net_addr_union *network = networks + count;
+    uint size = bgp_peek_ip(network, data + used, length - used, ipv4);
+    if (!size) break;
+    uint hash = ipv4 ? net_hash_ip4(&network->ip4) : net_hash_ip6(&network->ip6);
+    slots[count] = hash >> table->hash_shift;
+    __builtin_prefetch(table->hash_table + slots[count]);
+    used += size;
+    count++;
+  }
+  for (uint lane = 0; lane < count; lane++)
+    __builtin_prefetch(table->hash_table[slots[lane]]);
+  for (uint lane = 0; lane < count; lane++)
+  {
+    net *head = fib_node_to_user(table, table->hash_table[slots[lane]]);
+    if (head) __builtin_prefetch(head->routes);
+  }
+  for (uint lane = 0; lane < count; lane++)
+    rte_update3(channel, &networks[lane].n, NULL, state->last_src);
+  return used;
+}
+
 static uint
 bgp_batch_ip(struct bgp_parse_state *s, byte *pos, uint len, rta *attrs)
 {
@@ -1752,26 +1810,12 @@ bgp_batch_ip(struct bgp_parse_state *s, byte *pos, uint len, rta *attrs)
   int v4 = channel->net_type == NET_IP4;
   while (used < len && count < ARRAY_SIZE(nodes))
   {
-    uint bits = pos[used], bytes = (bits + 7) / 8;
-    if (bits > (v4 ? 32u : 128u) || bytes >= len - used) break;
+    uint size = bgp_peek_ip(&nodes[count].address, pos + used, len - used, v4);
+    if (!size) break;
     net_addr *addr = nodes[count].network.n.addr;
-    if (v4)
-    {
-      ip4_addr ip = IP4_NONE;
-      memcpy(&ip, pos + used + 1, bytes);
-      nodes[count].address.ip4 = NET_ADDR_IP4(ip4_ntoh(ip), bits);
-      net_normalize_ip4(&nodes[count].address.ip4);
-    }
-    else
-    {
-      ip6_addr ip = IP6_NONE;
-      memcpy(&ip, pos + used + 1, bytes);
-      nodes[count].address.ip6 = NET_ADDR_IP6(ip6_ntoh(ip), bits);
-      net_normalize_ip6(&nodes[count].address.ip6);
-    }
     for (uint prev = 0; prev < count; prev++)
       if (net_equal(nodes[prev].network.n.addr, addr)) goto submit;
-    used += bytes + 1;
+    used += size;
     count++;
   }
 submit:
@@ -1819,7 +1863,7 @@ bgp_decode_nlri_ip4(struct bgp_parse_state *s, byte *pos, uint len, rta *a)
   const int withdraw = bgp_plain_withdraw(s, a);
   while (len)
   {
-    uint used = withdraw ? 0 : bgp_batch_ip(s, pos, len, a);
+    uint used = withdraw ? bgp_withdraw_batch(s, pos, len) : bgp_batch_ip(s, pos, len, a);
     if (used) { ADVANCE(pos, len, used); continue; }
     net_addr_ip4 net;
     u32 path_id = 0;
@@ -1913,7 +1957,7 @@ bgp_decode_nlri_ip6(struct bgp_parse_state *s, byte *pos, uint len, rta *a)
   const int withdraw = bgp_plain_withdraw(s, a);
   while (len)
   {
-    uint used = withdraw ? 0 : bgp_batch_ip(s, pos, len, a);
+    uint used = withdraw ? bgp_withdraw_batch(s, pos, len) : bgp_batch_ip(s, pos, len, a);
     if (used) { ADVANCE(pos, len, used); continue; }
     net_addr_ip6 net;
     u32 path_id = 0;

@@ -7,16 +7,16 @@ from pathlib import Path
 import sys
 
 
-def prefixes(family):
+def prefixes(family, size):
     if family == 4:
-        return {f"10.{index // 256}.{index % 256}.0/24" for index in range(1024)}
-    return {str(IPv6Network(f"2001:db8:1:{index:x}::/64")) for index in range(1024)}
+        return {f"10.{index // 256}.{index % 256}.0/24" for index in range(size)}
+    return {str(IPv6Network(f"2001:db8:1:{index:x}::/64")) for index in range(size)}
 
 
-def config(peer, family, count):
+def config(peer, family, count, size):
     other = 3 - peer
     addr = "192.0.2." if family == 4 else "2001:db8::"
-    routes = "\n".join(f"route {prefix} blackhole;" for prefix in sorted(prefixes(family)))
+    routes = "\n".join(f"route {prefix} blackhole;" for prefix in sorted(prefixes(family, size)))
     communities = "\n".join(f"bgp_community.add((64512, {value}));" for value in range(count))
     return f"""
 router id 192.0.2.{peer};
@@ -46,15 +46,15 @@ protocol bgp session1 {{
 """
 
 
-def exercise(lab, family, count, expect_worker):
+def exercise(lab, family, count, args):
     sender = lab.node(f"tx{family}")
     receiver = lab.node(f"rx{family}")
     lab.link(sender, receiver, ("192.0.2.1/24", "192.0.2.2/24"),
              ("2001:db8::1/64", "2001:db8::2/64"))
-    sender.start("new", config(1, family, count))
-    receiver.start("new", config(2, family, count))
+    sender.start("new", config(1, family, count, args.routes))
+    receiver.start("new", config(2, family, count, args.routes))
     lab.wait_up(sender, "session1", "Established")
-    expected = prefixes(family)
+    expected = prefixes(family, args.routes)
 
     def routes():
         return set(receiver.routes(f"table master{family} protocol session1"))
@@ -64,7 +64,7 @@ def exercise(lab, family, count, expect_worker):
     lab.wait(lambda: not routes(), 10, f"IPv{family} withdrawals")
     sender.cli("enable source_routes")
     lab.wait(lambda: routes() == expected, 10, f"IPv{family} readvertisements")
-    if expect_worker and "Cached pre-encoded UPDATE attributes" not in sender.log():
+    if count == 80 and not args.sync and "Cached pre-encoded UPDATE attributes" not in sender.log():
         raise RuntimeError(f"IPv{family} background encoder did not supply any UPDATE")
 
 
@@ -74,7 +74,10 @@ def main():
     suite = Path(__file__).resolve().parents[2] / "BIRD2-Rust/tests/interop"
     parser.add_argument("--suite", type=Path, default=suite)
     parser.add_argument("--sync", action="store_true", help="test builds without workers")
+    parser.add_argument("--routes", type=int, default=1024)
     args = parser.parse_args()
+    if not 1024 <= args.routes <= 65536:
+        parser.error("--routes must be between 1024 and 65536")
     sys.path.insert(0, str(args.suite.resolve()))
     import netlab
 
@@ -85,7 +88,7 @@ def main():
         lab = netlab.Lab({"new": args.build.resolve() / "bird"})
         try:
             for family in (4, 6):
-                exercise(lab, family, count, count == 80 and not args.sync)
+                exercise(lab, family, count, args)
         finally:
             lab.close()
 
