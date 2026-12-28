@@ -24,6 +24,10 @@
 #include "filter/filter.h"
 #include "filter/f-inst.h"
 
+#ifdef CONFIG_BGP
+#include "proto/bgp/bgp.h"
+#endif
+
 pool *proto_pool;
 list STATIC_LIST_INIT(proto_list);
 
@@ -261,6 +265,16 @@ channel_schedule_feed(struct channel *c, int initial)
   ev_schedule_work(c->feed_event);
 }
 
+static inline int
+channel_feed_step(struct channel *channel)
+{
+#ifdef CONFIG_BGP
+  if (channel->refeeding && channel->channel == &channel_bgp)
+    return bgp_refeed_step(channel);
+#endif
+  return rt_feed_channel(channel);
+}
+
 static void
 channel_feed_loop(void *ptr)
 {
@@ -279,7 +293,7 @@ channel_feed_loop(void *ptr)
   }
 
   // DBG("Feeding protocol %s continued\n", p->name);
-  if (!rt_feed_channel(c))
+  if (!channel_feed_step(c))
   {
     ev_schedule_work(c->feed_event);
     return;

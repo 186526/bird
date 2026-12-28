@@ -130,6 +130,11 @@
 #include "lib/string.h"
 
 #include "bgp.h"
+#ifdef __has_include
+#if __has_include("txqueue.h")
+#include "txqueue.h"
+#endif
+#endif
 #include "proto/bmp/bmp.h"
 
 
@@ -2296,6 +2301,136 @@ bgp_reload_routes(struct channel *C)
     bgp_schedule_packet(p->conn, c, PKT_ROUTE_REFRESH);
 }
 
+/* This optional refresh experiment does not own queued route data. The
+ * usual TX event remains scheduled, including for an unmarked refresh. */
+static int
+bgp_refeed_safe(struct bgp_channel *channel)
+{
+  struct channel *base = &channel->c;
+  struct bgp_proto *peer = (void *) base->proto;
+  struct bgp_conn *conn = peer->conn;
+
+  if (!conn || !conn->sk || conn->state != BS_ESTABLISHED ||
+      conn->tx_end || conn->sk->tpos != conn->sk->tbuf || conn->packets_to_send ||
+      (conn->channels_to_send & ~(1u << channel->index)) ||
+      (channel->packets_to_send & (1u << PKT_ROUTE_REFRESH)))
+    return 0;
+
+  if (channel->withdraw_bucket)
+  {
+#ifdef BIRD_BGP_TXQUEUE_H
+    if (!bgp_bucket_empty(channel->withdraw_bucket))
+#else
+    if (!EMPTY_LIST(channel->withdraw_bucket->prefixes))
+#endif
+      return 0;
+  }
+
+  return (base->channel_state == CS_UP) && (base->export_state == ES_FEEDING) &&
+    base->refeeding && !base->refeed_pending && !base->reload_pending &&
+    !base->reload_active && !base->out_limit.action && !base->out_table &&
+    (base->out_filter == FILTER_ACCEPT) && (base->ra_mode == RA_OPTIMAL) &&
+    !base->gr_wait && !base->gr_lock && !peer->p.gr_recovery && !peer->gr_active_num &&
+    !channel->gr_active && !channel->add_path_tx && !channel->add_path_rx &&
+    (channel->load_state == BFS_NONE) && !base->proto->reconfiguring &&
+    (config_status() == CONF_DONE) &&
+    (channel->feed_state == BFS_NONE || channel->feed_state == BFS_REFRESHING) &&
+    (channel->afi == BGP_AF_IPV4 || channel->afi == BGP_AF_IPV6);
+}
+
+static size_t
+bgp_refeed_bytes(struct bgp_channel *channel)
+{
+  size_t bytes = channel->refeed_allocated + bgp_origin_bytes(channel) +
+    HASH_SIZE(channel->bucket_hash) * sizeof(void *);
+#ifdef BIRD_BGP_TXQUEUE_H
+  return bytes + bgp_tx_bytes(channel);
+#else
+  return bytes + HASH_SIZE(channel->prefix_hash) * sizeof(void *) +
+    channel->prefix_hash.count * (sizeof(struct bgp_prefix) + net_addr_length[channel->c.net_type]);
+#endif
+}
+
+#ifndef BGP_REFILL_WATERMARK
+#define BGP_REFILL_WATERMARK 4608
+#endif
+
+/* Rank once before returning to the TX event, never per UPDATE. Equal
+ * counts retain FIFO priority. Withdrawals always use a separate queue. */
+static void
+bgp_promote_fullest(struct bgp_channel *channel)
+{
+  struct bgp_bucket *bucket, *best = NULL;
+  uint highest = 1;
+  WALK_LIST(bucket, channel->bucket_queue)
+  {
+#ifdef BIRD_BGP_TXQUEUE_H
+    uint pending = bgp_bucket_pending(bucket);
+#else
+    uint pending = list_length(&bucket->prefixes);
+#endif
+    if (pending > highest)
+    {
+      best = bucket;
+      highest = pending;
+    }
+  }
+
+  if (best && best != HEAD(channel->bucket_queue))
+  {
+    rem_node(&best->send_node);
+    add_head(&channel->bucket_queue, &best->send_node);
+  }
+}
+
+int
+bgp_refeed_step(struct channel *base)
+{
+  struct bgp_channel *channel = (void *) base;
+  if (!bgp_refeed_safe(channel) || !EMPTY_LIST(channel->bucket_queue))
+    return rt_feed_channel(base);
+
+  /* current_time() is sampled by io_loop before running the work list.
+   * Sharing this bound avoids charging one full millisecond per peer. */
+  btime callback_limit = current_time_now() + 1 MS_;
+  btime queue_limit = current_time() + 2 MS_;
+  btime deadline = MIN(callback_limit, queue_limit);
+  channel->refeed_allocated = 0;
+  size_t previous = bgp_refeed_bytes(channel);
+  u32 start = base->refeed_count;
+
+  for (uint step = 0; step < 24; step++)
+  {
+    int finished = rt_feed_channel(base);
+    if (!bgp_refeed_safe(channel))
+      return finished;
+
+    if (finished)
+    {
+      if (base->refeed_count - start >= BGP_REFILL_WATERMARK)
+        bgp_promote_fullest(channel);
+      return 1;
+    }
+
+    btime instant = current_time_now();
+    timer *first = timers_first(&main_timeloop);
+    if ((instant >= deadline) || (first && first->expires <= instant))
+      break;
+
+    /* Reserve the cost of the last step before attempting another one.
+     * A single normal 256-route step is always allowed to make progress. */
+    size_t used = bgp_refeed_bytes(channel);
+    if ((used >= 512 * 1024) || ((used > previous) && (used - previous >= 512 * 1024 - used)))
+    {
+      bgp_promote_fullest(channel);
+      break;
+    }
+    previous = used;
+  }
+
+  return 0;
+}
+
 static void
 bgp_feed_begin(struct channel *C, int initial)
 {
@@ -2309,6 +2444,10 @@ bgp_feed_begin(struct channel *C, int initial)
   /* This should not happen */
   if (!p->conn)
     return;
+
+  /* Restarting a feed cancels its predecessor, even without BoRR. */
+  if (!initial)
+    bgp_clear_origins(c);
 
   if (initial && p->cf->gr_mode)
     c->feed_state = BFS_LOADING;
@@ -2338,6 +2477,9 @@ bgp_feed_end(struct channel *C)
   /* This should not happen */
   if (!p->conn)
     return;
+
+  if (C->refeeding)
+    bgp_clear_origins(c);
 
   /* Non-demarcated feed ended, nothing to do */
   if (c->feed_state == BFS_NONE)

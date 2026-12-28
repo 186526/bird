@@ -56,6 +56,22 @@ For a source-tree run, use the absolute plugin and cache paths in INSTALL.
 See doc/filter-compiler.md for the plugin contract and test commands.
 Route flap damping is disabled on each channel until explicitly configured.
 
+Grouped BGP refresh experiment
+==============================
+
+This branch allows independent prefixes to share UPDATE messages during
+eligible refreshes. The unicast queue uses a per-slot membership bitmap
+to skip negative lookups. A possible match still requires comparing the
+entire prefix. ADD-PATH continues to use the original queue.
+
+Each channel can reuse exported attributes while the matching bucket
+remains queued. The 256-entry index releases its route references when
+buckets drain. The encoder reads the queued attributes for each UPDATE.
+
+After building the daemon with GCC, run `bash test/txqueue_collision.sh'
+to check IPv4 and IPv6 replacements, resizing and reference release with ASan
+and UBSan. The test links against the configured daemon objects.
+
 Documentation
 =============
 

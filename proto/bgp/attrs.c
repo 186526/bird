@@ -1887,6 +1887,10 @@ bgp_encode_bucket(struct bgp_write_state *s, struct bgp_bucket *bucket, byte *bu
     if (bucket->encoded)
     {
       if (bucket->encoded_len > end - buf) return -1;
+#ifdef DEBUGGING
+      int actual = bgp_encode_attrs(s, bucket->eattrs, buf, end);
+      ASSERT_DIE((actual == bucket->encoded_len) && !memcmp(buf, bucket->encoded, actual));
+#endif
       if (s->mp_reach) s->mp_next_hop = bgp_find_attr(bucket->eattrs, BA_NEXT_HOP);
       memcpy(buf, bucket->encoded, bucket->encoded_len);
       return bucket->encoded_len;
@@ -1895,7 +1899,8 @@ bgp_encode_bucket(struct bgp_write_state *s, struct bgp_bucket *bucket, byte *bu
 #endif
   int len = bgp_encode_attrs(s, bucket->eattrs, buf, end);
 #ifdef CONFIG_BGP_OPTIMIZATIONS
-  if (!s->sham && !s->mpls && len > 0 && (bucket->compact ? bucket->first != bucket->last : HEAD(bucket->prefixes) != TAIL(bucket->prefixes)))
+  if (!s->sham && !s->mpls && len > 0 &&
+      (bucket->compact ? bucket->first != bucket->last : HEAD(bucket->prefixes) != TAIL(bucket->prefixes)))
   {
     bucket->encoded_len = len;
     bucket->encoded = mb_alloc(s->channel->pool, len);
@@ -1921,7 +1926,7 @@ struct bgp_origin_slot {
 uint
 bgp_origin_bytes(struct bgp_channel *channel)
 {
-  return channel->origins ? BGP_ORIGIN_SLOTS * sizeof(*channel->origins) : 0;
+  return channel->origins ? BGP_ORIGIN_SLOTS * sizeof(*channel->origins) + 64 : 0;
 }
 
 static inline void
@@ -2015,6 +2020,9 @@ bgp_get_bucket(struct bgp_channel *c, ea_list *new)
     if (!(a->type & EAF_EMBEDDED))
       size += BIRD_ALIGN(sizeof(struct adata) + a->u.ptr->length, EA_DATA_ALIGN);
   }
+
+  if ((c->c.export_state == ES_FEEDING) && c->c.refeeding)
+    c->refeed_allocated += MAX(size, sizeof(*b) + 152) + 64;
 
   /* Create the bucket */
   b = bgp_alloc_bucket(c, size);

@@ -32,6 +32,7 @@ struct bgp_txq {
   resource resource;
   byte **chunks;
   u32 *heads;
+  byte *tags;
   uint allocated, used, stride, mask, free, high, live, garbage;
   uint sweep;
   struct bgp_bucket *cursor;
@@ -49,7 +50,7 @@ static inline uint
 tx_hash(const net_addr *addr)
 {
   uint hash = net_hash(addr);
-  return u32_hash(hash ^ (hash >> 16)) >> 8;
+  return u32_hash(hash ^ (hash >> 16));
 }
 
 static inline void
@@ -103,16 +104,32 @@ static const struct resclass tx_class = {
   .free = tx_destroy, .dump = tx_dump, .memsize = tx_memsize,
 };
 
+/* A stale bit can only force a full comparison. Clear bits on rebuild
+ * or full drain, never on removal of one member of a collision chain. */
+static inline byte
+tx_tag(u32 hash)
+{
+  return 1u << (hash >> 29);
+}
+
+static void
+tx_heads(struct bgp_channel *channel, uint size)
+{
+  struct bgp_txq *queue = channel->txq;
+  queue->mask = size - 1;
+  queue->heads = mb_allocz(channel->pool, size * (sizeof(u32) + 1));
+  queue->tags = (byte *) (queue->heads + size);
+}
+
 void
 bgp_tx_init(struct bgp_channel *channel)
 {
   struct bgp_txq *queue = ralloc(channel->pool, &tx_class);
   queue->stride = 8 + net_addr_length[channel->c.net_type];
-  queue->mask = TX_CHUNK - 1;
-  queue->heads = mb_allocz(channel->pool, TX_CHUNK * sizeof(u32));
+  channel->txq = queue;
+  tx_heads(channel, TX_CHUNK);
   queue->allocated = 4;
   queue->chunks = xmalloc(queue->allocated * sizeof(byte *));
-  channel->txq = queue;
 }
 
 void
@@ -132,7 +149,7 @@ bgp_tx_bytes(struct bgp_channel *channel)
       channel->prefix_hash.count * (sizeof(struct bgp_prefix) + net_addr_length[channel->c.net_type]);
 
   return sizeof(*queue) + queue->allocated * sizeof(void *) +
-    (queue->mask + 1) * sizeof(u32) + queue->used * TX_CHUNK * queue->stride;
+    (queue->mask + 1) * (sizeof(u32) + 1) + queue->used * TX_CHUNK * queue->stride;
 }
 
 void
@@ -148,11 +165,10 @@ bgp_tx_reset(struct bgp_channel *channel)
   if (queue->mask >= 2 * TX_CHUNK)
   {
     mb_free(queue->heads);
-    queue->mask = TX_CHUNK - 1;
-    queue->heads = mb_allocz(channel->pool, TX_CHUNK * sizeof(u32));
+    tx_heads(channel, TX_CHUNK);
   }
   else
-    memset(queue->heads, 0, (queue->mask + 1) * sizeof(u32));
+    memset(queue->heads, 0, (queue->mask + 1) * (sizeof(u32) + 1));
 
   queue->free = queue->high = queue->garbage = queue->sweep = queue->prev = 0;
   queue->cursor = NULL;
@@ -171,15 +187,35 @@ tx_grow(struct bgp_channel *channel)
   queue->chunks[queue->used++] = (bytes == page_size) ? alloc_page() : xmalloc(bytes);
 }
 
+static inline void
+tx_reindex(struct bgp_txq *queue, struct tx_item *item, uint index)
+{
+  u32 hash = tx_hash((const net_addr *) item->net);
+  uint slot = (hash >> 8) & queue->mask;
+  queue->tags[slot] |= tx_tag(hash);
+  item->chain = queue->heads[slot];
+  queue->heads[slot] = index;
+}
+
 static void
 tx_resize(struct bgp_channel *channel)
 {
   struct bgp_txq *queue = channel->txq;
   uint size = queue->mask + 1;
-  u32 *heads = mb_allocz(channel->pool, 2 * size * sizeof(u32));
-  queue->mask = 2 * size - 1;
+  u32 *old = queue->heads;
+  tx_heads(channel, size * 2);
+  /* With every allocated index live, the chunks themselves enumerate the
+   * hash members. Rebuild in storage order without following old chains. */
+  if (queue->live == queue->high)
+  {
+    for (uint index = 1; index <= queue->high; index++)
+      tx_reindex(queue, tx_at(queue, index), index);
+    mb_free(old);
+    return;
+  }
+
   for (uint pos = 0; pos < size; pos++)
-    for (uint index = queue->heads[pos], next; index; index = next)
+    for (uint index = old[pos], next; index; index = next)
     {
       struct tx_item *item = tx_at(queue, index);
       next = item->chain;
@@ -188,16 +224,13 @@ tx_resize(struct bgp_channel *channel)
         tx_recycle(queue, index);
         continue;
       }
-      uint slot = tx_hash((const net_addr *) item->net) & queue->mask;
-      item->chain = heads[slot];
-      heads[slot] = index;
+      tx_reindex(queue, item, index);
     }
-  mb_free(queue->heads);
-  queue->heads = heads;
+  mb_free(old);
 }
 
 /* Reclaim dead records during prolonged backpressure, even if no bucket
- * drains. The cursor is invalidated before a bucket is removed or sent. */
+ * drains. A non-mutating peek must preserve the cursor across notifications. */
 static void
 tx_sweep(struct bgp_channel *channel)
 {
@@ -271,11 +304,16 @@ bgp_tx_put(struct bgp_channel *channel, struct bgp_bucket *bucket, const net_add
   struct bgp_txq *queue = channel->txq;
   if ((queue->high >= 512) && (queue->garbage > queue->high / 2))
     tx_sweep(channel);
-  if (queue->live >= 2 * (queue->mask + 1))
+  if (queue->live >= 3 * (queue->mask + 1))
     tx_resize(channel);
 
-  u32 *head = &queue->heads[tx_hash(net) & queue->mask];
-  for (u32 *link = head; *link; )
+  u32 hash = tx_hash(net);
+  uint slot = (hash >> 8) & queue->mask;
+  u32 *head = &queue->heads[slot];
+  byte tag = tx_tag(hash);
+  int possible = queue->tags[slot] & tag;
+  queue->tags[slot] |= tag;
+  for (u32 *link = head; possible && *link; )
   {
     struct tx_item *old = tx_at(queue, *link);
     if ((old->net[0] != TX_SENT) && net_equal((const net_addr *) old->net, net))
@@ -312,17 +350,19 @@ int
 bgp_tx_empty(struct bgp_bucket *bucket)
 {
   struct bgp_txq *queue = bucket->queue;
-  if (queue->cursor == bucket)
-    queue->cursor = NULL;
   while (bucket->first)
   {
     uint index = bucket->first;
     struct tx_item *item = tx_at(queue, index);
     if (item->net[0])
       return 0;
+    if ((queue->cursor == bucket) && (queue->prev == index))
+      queue->prev = 0;
     bucket->first = item->next;
     tx_recycle(queue, index);
   }
+  if (queue->cursor == bucket)
+    queue->cursor = NULL;
   bucket->last = 0;
   return 1;
 }
@@ -350,7 +390,8 @@ bgp_tx_encode(struct bgp_bucket *bucket, byte *dest, uint size, uint reserve)
   byte *start = dest;
   while ((size >= reserve) && !bgp_tx_empty(bucket))
   {
-    struct tx_item *item = tx_at(queue, bucket->first);
+    uint index = bucket->first;
+    struct tx_item *item = tx_at(queue, index);
     uint length = (item->net[1] + 7) / 8;
     *dest++ = item->net[1];
     if (item->net[0] == NET_IP4)
@@ -366,6 +407,8 @@ bgp_tx_encode(struct bgp_bucket *bucket, byte *dest, uint size, uint reserve)
     dest += length;
     size -= length + 1;
     item->net[0] = TX_SENT;
+    if ((queue->cursor == bucket) && (queue->prev == index))
+      queue->prev = 0;
     bucket->first = item->next;
     queue->live--;
     queue->garbage++;
@@ -378,12 +421,15 @@ bgp_tx_encode(struct bgp_bucket *bucket, byte *dest, uint size, uint reserve)
 void
 bgp_tx_withdraw(struct bgp_channel *channel, struct bgp_bucket *bucket)
 {
+  struct bgp_txq *queue = channel->txq;
   struct bgp_bucket *withdraw = channel->withdraw_bucket;
   while (!bgp_tx_empty(bucket))
   {
     uint index = bucket->first;
     struct tx_item *item = tx_at(bucket->queue, index);
     log(L_ERR "%s: - withdrawing %N", channel->c.proto->name, item->net);
+    if ((queue->cursor == bucket) && (queue->prev == index))
+      queue->prev = 0;
     bucket->first = item->next;
     item->next = 0;
     tx_append(withdraw, index);
