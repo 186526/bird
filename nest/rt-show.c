@@ -343,66 +343,85 @@ rt_show_exact(struct cli *c, struct rt_show_data *d)
   return 1;
 }
 
-/* The iterator stays detached only while processing this batch. A plain
- * count has no filters or export callbacks that could mutate these nets. */
-static int
-rt_show_count_batch(struct cli *client, struct rt_show_data *show, struct fib *fib, uint limit)
+/* A plain count has no filter or export callbacks. Keep pointers only
+ * within the step, and reattach the iterator before yielding to the CLI. */
+static uint
+rt_count_collect(struct fib *fib, struct fib_iterator *cursor, net **batch, uint limit)
 {
-  struct fib_iterator *cursor = &show->fit;
-  net *batch[64], *next = NULL;
   uint used = 0;
-
   FIB_ITERATE_START(fib, cursor, net, network)
   {
     if (used == limit)
     {
-      next = network;
-      break;
+      FIB_ITERATE_PUT(cursor);
+      return used;
     }
 
-    if (!used)
-    {
-      uint end = MIN(cursor->hash + limit, fib->hash_size);
-      for (uint slot = cursor->hash + 1; slot < end; slot++)
-	__builtin_prefetch(fib->hash_table[slot]);
-    }
+    if ((hpos_ + 32) < fib->hash_size)
+      __builtin_prefetch(fib->hash_table[hpos_ + 32]);
 
     batch[used++] = network;
-    if (network->routes)
+    rte *head = network->routes;
+    if (head)
     {
-      __builtin_prefetch(network->routes);
-      __builtin_prefetch(&network->routes->flags);
+      __builtin_prefetch(head);
+      __builtin_prefetch(&head->flags);
     }
   }
   FIB_ITERATE_END;
+  FIB_ITERATE_PUT_END(cursor);
+  return used;
+}
 
-  uint visible = 0;
-  for (uint pos = 0; pos < used; pos++)
+static int
+rt_show_count_step(struct cli *client, struct rt_show_data *show, struct fib *fib, uint limit)
+{
+  struct fib_iterator *cursor = &show->fit;
+  net *batch[64];
+
+  do
   {
-    if (show->resume_net || rt_show_yield(show))
+    uint count = MIN(MIN(limit, 4096 - show->examined), ARRAY_SIZE(batch));
+    uint used = rt_count_collect(fib, cursor, batch, count);
+    uint visible = 0, pos = 0;
+    for (; pos < used; pos++)
     {
-      next = batch[pos];
-      break;
+      rte *head = batch[pos]->routes;
+      if (show->examined >= 4096)
+        break;
+      if (head && head->next)
+      {
+        rt_show_net(client, batch[pos], show, BIRD_FC_CONTINUE);
+        if (show->resume_net || rt_show_yield(show))
+        {
+          pos++;
+          break;
+        }
+      }
+      else
+      {
+        show->examined++;
+        visible += rte_is_valid(head);
+      }
     }
 
-    rte *head = batch[pos]->routes;
-    if (head && head->next)
-      rt_show_net(client, batch[pos], show, BIRD_FC_CONTINUE);
-    else
+    show->rt_counter += visible;
+    show->show_counter += visible;
+    show->net_counter += visible;
+    if (pos < used)
     {
-      show->examined++;
-      visible += rte_is_valid(head);
+      fit_get(fib, cursor);
+      fit_put(cursor, &batch[pos]->n);
+      return 1;
     }
+
+    limit -= used;
+    if (show->resume_net)
+      return 1;
   }
-
-  show->rt_counter += visible;
-  show->show_counter += visible;
-  show->net_counter += visible;
-  if (next)
-    fit_put(cursor, &next->n);
-  else if (show->resume_net)
-    FIB_ITERATE_PUT_END(cursor);
-  return next || show->resume_net;
+  while (cursor->prev && limit && (show->examined < 4096) &&
+         (!show->deadline || current_time_now() < show->deadline));
+  return cursor->prev != NULL;
 }
 
 static void
@@ -410,10 +429,10 @@ rt_show_cont(struct cli *c)
 {
   struct rt_show_data *d = c->rover;
   struct rtable *tab = d->tab->table;
+  d->examined = 0;
 #ifdef CONFIG_CLI_SCHEDULING
   unsigned max = 4096;
   d->remaining = 256;
-  d->examined = 0;
   d->deadline = current_time_now() + 5 MS_;
 #elif defined(DEBUGGING)
   unsigned max = 4;
@@ -478,12 +497,8 @@ rt_show_cont(struct cli *c)
 
   if (rt_show_plain_count(d))
   {
-    while (rt_show_count_batch(c, d, fib, MIN(max, 64)))
-    {
-      if (d->resume_net || rt_show_yield(d) || max <= 64)
-	return;
-      max -= 64;
-    }
+    if (rt_show_count_step(c, d, fib, max))
+      return;
   }
   else if (d->trie_walk)
   {
