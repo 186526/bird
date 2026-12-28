@@ -61,6 +61,7 @@ struct evpn_proto {
   struct proto p;
   struct channel *eth_channel;
   struct channel *evpn_channel;
+  struct rta *mac_attrs;		/* Local MAC routes in the default VNI */
 
   struct iface *bridge_dev;		/* MAC-VRF */
 

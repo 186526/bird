@@ -61,6 +61,13 @@ Route flap damping is disabled on each channel until explicitly configured.
 Route processing experiments
 ============================
 
+For the measured Linux build, use a fresh source checkout and run
+
+    autoreconf
+    ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
+      CC="clang -DRTA_INDEX_DYNAMIC -DBIRD_NETLINK_BATCH=16 -DBIRD_FC_NO_PREFETCH"
+    make -j4
+
 The default attribute index keeps its 32768-bucket ceiling. RTA_INDEX_DYNAMIC
 allows the chains to grow within a 16 MiB index budget, including rebuilds.
 Use RTA_INDEX_SWISS in place of RTA_INDEX_DYNAMIC to test 16-slot groups
@@ -76,9 +83,10 @@ in an isolated network namespace with the sibling BIRD2-Rust checkout.
 
 RT_FEED_PREFETCH=0 disables shared table-walk lookahead. With
 RT_PREFETCH_ROUTES_ONLY the walker skips attribute lookahead. The default
-walk prefetches routes and attributes.
-Pipe can keep a reference to cached attributes of simple nonrecursive routes.
-Run python3 -B test/pipe_refs.py to check this path.
+walk prefetches routes and attributes. Pipe can keep a reference to cached
+attributes of simple nonrecursive routes. EVPN can reuse local MAC attributes
+within the default VNI. Check these paths with python3 -B test/pipe_refs.py
+and python3 -B test/evpn_mac.py --rust ../BIRD2-Rust ./bird.
 
 Grouped BGP refresh experiment
 ==============================

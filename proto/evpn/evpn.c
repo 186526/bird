@@ -178,6 +178,13 @@ evpn_get_encap(struct evpn_proto *p)
 }
 
 static void
+evpn_clear_mac_attrs(struct evpn_proto *p)
+{
+  rta_free(p->mac_attrs);
+  p->mac_attrs = NULL;
+}
+
+static void
 evpn_announce_mac(struct evpn_proto *p, const net_addr_eth *n0, rte *new)
 {
   struct channel *c = p->evpn_channel;
@@ -188,6 +195,16 @@ evpn_announce_mac(struct evpn_proto *p, const net_addr_eth *n0, rte *new)
 
   if (new)
   {
+    /* All local MACs in the default VNI share the same attributes until
+     * reconfiguration. Leave per-route processing on the uncached path. */
+    bool cacheable = (v->vni == p->vni) && !c->in_filter && !c->damping && !p->p.mpls_map;
+    if (cacheable && p->mac_attrs)
+    {
+      rte *route = rte_get_temp(rta_clone(p->mac_attrs), p->p.main_source);
+      rte_update2(c, n, route, p->p.main_source);
+      return;
+    }
+
     rta *a = alloca(RTA_MAX_SIZE);
     *a = (rta) {
       .source = RTS_EVPN,
@@ -206,6 +223,12 @@ evpn_announce_mac(struct evpn_proto *p, const net_addr_eth *n0, rte *new)
     ea_set_attr_ptr(&a->eattrs, tmp_linpool, EA_BGP_EXT_COMMUNITY, BAF_OPTIONAL | BAF_TRANSITIVE, EAF_TYPE_EC_SET, ad);
 
     ea_set_attr_u32(&a->eattrs, tmp_linpool, EA_MPLS_LABEL, 0, EAF_TYPE_INT, v->vni);
+
+    if (cacheable)
+    {
+      p->mac_attrs = rta_lookup(a);
+      a = rta_clone(p->mac_attrs);
+    }
 
     rte *e = rte_get_temp(a, p->p.main_source);
     rte_update2(c, n, e, p->p.main_source);
@@ -1139,6 +1162,8 @@ evpn_shutdown(struct proto *P)
   if (p->p.proto_state == PS_UP)
     evpn_withdraw_vlans(p);
 
+  evpn_clear_mac_attrs(p);
+
   // proto_shutdown_mpls_map(P, 1);
 
   return PS_DOWN;
@@ -1149,6 +1174,8 @@ evpn_reconfigure(struct proto *P, struct proto_config *CF)
 {
   struct evpn_proto *p = (void *) P;
   struct evpn_config *cf = (void *) CF;
+
+  evpn_clear_mac_attrs(p);
 
   if (!proto_configure_channel(P, &p->eth_channel, proto_cf_find_channel(CF, NET_ETH)) ||
       !proto_configure_channel(P, &p->evpn_channel, proto_cf_find_channel(CF, NET_EVPN)) ||
