@@ -537,6 +537,16 @@ rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
 
   FIB_ITERATE_START(&p->rtable, &ifa->tx_fit, struct rip_entry, en)
   {
+    if ((p->rtable.entries >= 4096) && (hpos_ + 8 < p->rtable.hash_size))
+    {
+      struct rip_entry *ahead = fib_node_to_user(&p->rtable, p->rtable.hash_table[hpos_ + 8]);
+      if (ahead)
+      {
+        __builtin_prefetch(ahead);
+        __builtin_prefetch(&ahead->n);
+      }
+    }
+
     /* Dummy entries */
     if (!en->valid)
       goto next_entry;
