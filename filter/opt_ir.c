@@ -22,10 +22,16 @@ struct value_slot { uint index; enum f_type type; };
  * A logical negation exchanges the two groups without changing the branch. */
 struct edges { u64 taken, skipped; };
 struct predicate { struct edges yes, no; };
+struct inline_frame {
+  struct value_slot locals[BIRD_FC_LOCALS];
+  uint base, limit;
+  struct edges exits;
+};
 struct builder {
   struct bird_fc_insn code[BIRD_FC_SLOTS];
   struct value_slot stack[BIRD_FC_SLOTS];
   uint top, count, first_read;
+  struct inline_frame *frame;
   struct predicate pending;
   const struct f_val *matches[BIRD_FC_SLOTS];
   uint match_count;
@@ -61,9 +67,11 @@ push(struct builder *b, struct bird_fc_insn op, enum f_type type)
     return 0;
 
 #ifdef CONFIG_FILTER_IR_OPT
-  if (op.op == FC_READ)
+  if (op.op == FC_READ || (op.op == FC_IMM && type != T_VOID) ||
+      (op.op >= FC_ADD && op.op <= FC_NOT) || op.op == FC_DIV_CONST)
     for (uint pos = b->first_read; pos < b->count; pos++)
-      if (b->code[pos].op == FC_READ && b->code[pos].imm == op.imm)
+      if (b->code[pos].op == op.op && b->code[pos].imm == op.imm &&
+          b->code[pos].left == op.left && b->code[pos].right == op.right)
       {
         b->stack[b->top++] = (struct value_slot) { pos, type };
         return 1;
@@ -281,12 +289,13 @@ static int
 branch(struct builder *builder)
 {
   if (has_edges(builder)) return 1;
-  if (builder->top != 1 || builder->stack[0].type != T_BOOL ||
+  uint base = builder->frame ? builder->frame->base : 0;
+  if (builder->top != base + 1 || builder->stack[base].type != T_BOOL ||
       builder->count == BIRD_FC_SLOTS) return 0;
   uint index = builder->count++;
-  builder->code[index] = (struct bird_fc_insn) { FC_BRANCH, builder->stack[0].index };
+  builder->code[index] = (struct bird_fc_insn) { FC_BRANCH, builder->stack[base].index };
   builder->pending.yes.taken = builder->pending.no.skipped = UINT64_C(1) << index;
-  builder->top = 0;
+  builder->top = base;
   return 1;
 }
 
@@ -380,15 +389,101 @@ emit_edit(struct builder *builder, const struct f_line *line, uint *pos)
   return 1;
 }
 
+/* Immutable IR values can be aliased directly. A reassignment only changes
+ * the mapping for subsequent reads in this activation, not the caller. */
 static int
-inline_call(struct builder *builder, const struct f_line_item *item, uint depth)
+local_value(struct builder *builder, const struct symbol *symbol, int read)
 {
-  const struct f_line *fn = item->i_FI_CALL.sym->function;
-  if (depth >= 4 || fn->args || fn->vars || fn->len < 2 || fn->len > BIRD_FC_SLOTS ||
-      !builder->top ||
-      builder->stack[builder->top-1].type != T_VOID || (item->flags & FIF_RECURSIVE))
+  struct inline_frame *frame = builder->frame;
+  enum f_type type = symbol->class & T_MASK;
+  if (!frame || symbol->offset >= frame->limit || (type != T_INT && type != T_BOOL))
     return 0;
-  uint base = --builder->top;
+
+  struct value_slot *local = frame->locals + symbol->offset;
+  if (read)
+  {
+    if (local->type != type || builder->top == BIRD_FC_SLOTS) return 0;
+    builder->stack[builder->top++] = *local;
+    return 1;
+  }
+
+  if (builder->top != frame->base + 1 || builder->stack[frame->base].type != type)
+    return 0;
+  *local = builder->stack[--builder->top];
+  return 1;
+}
+
+static int
+divide_constant(struct builder *builder)
+{
+  if (builder->top < 2) return 0;
+  struct value_slot right = builder->stack[--builder->top];
+  struct value_slot left = builder->stack[--builder->top];
+  struct bird_fc_insn divisor = builder->code[right.index];
+  if (left.type != T_INT || right.type != T_INT || divisor.op != FC_IMM || !divisor.imm)
+    return 0;
+  return push(builder, (struct bird_fc_insn) { FC_DIV_CONST, left.index, 0, divisor.imm }, T_INT);
+}
+
+static int
+bind_arguments(struct builder *builder, struct inline_frame *frame, const struct f_line *fn)
+{
+  if (builder->top <= fn->args || fn->args + fn->vars > BIRD_FC_LOCALS)
+    return 0;
+  frame->base = builder->top - fn->args - 1;
+  if (builder->stack[frame->base].type != T_VOID) return 0;
+  frame->limit = fn->args + fn->vars;
+  const struct f_arg *arg = fn->arg_list;
+  for (uint index = 0; index < fn->args; index++, arg = arg->next)
+  {
+    struct value_slot value = builder->stack[frame->base + 1 + index];
+    if ((value.type != T_INT && value.type != T_BOOL) ||
+        value.type != (arg->arg->class & T_MASK)) return 0;
+    frame->locals[index] = value;
+  }
+  builder->top = frame->base;
+  return 1;
+}
+
+/* Integer guards write a private result slot, then jump to its shared load.
+ * No value computed in a skipped branch may be reused after that branch. */
+static int
+store_result(struct builder *builder, uint depth)
+{
+  uint base = builder->frame->base;
+  if (has_edges(builder) || builder->top != base + 1 || builder->stack[base].type != T_INT ||
+      builder->count == BIRD_FC_SLOTS) return 0;
+  uint index = builder->stack[--builder->top].index;
+  builder->code[builder->count++] = (struct bird_fc_insn) { FC_STORE, index, 0, depth };
+  builder->first_read = builder->count;
+  return 1;
+}
+
+static int
+integer_guard(struct builder *builder, const struct f_line *body, uint depth)
+{
+  if (!body || body->len < 2 || body->len > BIRD_FC_SLOTS ||
+      body->items[body->len-1].fi_code != FI_RETURN || !branch(builder)) return 0;
+  struct inline_frame fallthrough = *builder->frame;
+  struct predicate test = builder->pending;
+  resolve(builder, test.yes);
+  builder->pending = (struct predicate) {};
+  for (uint pos = 0; pos < body->len - 1; pos++)
+    if (!expression(builder, body, &pos, depth + 1)) return 0;
+  if (!store_result(builder, depth) || builder->count == BIRD_FC_SLOTS) return 0;
+  *builder->frame = fallthrough;
+  uint jump = builder->count++;
+  builder->code[jump] = (struct bird_fc_insn) { FC_BRANCH, builder->code[jump-1].left };
+  builder->frame->exits.taken |= UINT64_C(1) << jump;
+  builder->frame->exits.skipped = builder->frame->exits.taken;
+  resolve(builder, test.no);
+  return 1;
+}
+
+static int
+inline_body(struct builder *builder, const struct f_line *fn, uint depth)
+{
+  struct inline_frame *frame = builder->frame;
   if (fn->items[fn->len-1].fi_code == FI_SWITCH && fn->return_type == T_INT)
     return inline_cases(builder, fn);
   if (fn->items[fn->len-1].fi_code != FI_RETURN) return 0;
@@ -397,7 +492,7 @@ inline_call(struct builder *builder, const struct f_line_item *item, uint depth)
   for (uint part = 0; part < fn->len - 1; part++)
   {
     const struct f_line_item *step = fn->items + part;
-    if (step->fi_code == FI_CONSTANT && builder->top == base && emit_edit(builder, fn, &part))
+    if (step->fi_code == FI_CONSTANT && builder->top == frame->base && emit_edit(builder, fn, &part))
       continue;
     if (step->fi_code != FI_CONDITION)
     {
@@ -405,18 +500,48 @@ inline_call(struct builder *builder, const struct f_line_item *item, uint depth)
       continue;
     }
     const struct f_line *otherwise = step->i_FI_CONDITION.fl3;
+    if (otherwise && otherwise->len) return 0;
+    if (fn->return_type == T_INT)
+    {
+      if (!integer_guard(builder, step->i_FI_CONDITION.fl2, depth)) return 0;
+      continue;
+    }
     int result = boolean_return(step->i_FI_CONDITION.fl2);
-    if (base || !result || (otherwise && otherwise->len) || !branch(builder)) return 0;
+    if (!result || !branch(builder)) return 0;
+    guarded = 1;
     merge_edges(result == F_ACCEPT ? &returns.yes : &returns.no, builder->pending.yes);
     resolve(builder, builder->pending.no);
     builder->pending = (struct predicate) {};
-    guarded = 1;
   }
-  if (!guarded) return has_edges(builder) || builder->top == base + 1;
+  if (frame->exits.taken)
+  {
+    if (!store_result(builder, depth)) return 0;
+    resolve(builder, frame->exits);
+    return push(builder, (struct bird_fc_insn) { .op = FC_LOCAL, .imm = depth }, T_INT);
+  }
+  if (!guarded)
+    return has_edges(builder) ? fn->return_type == T_BOOL :
+      builder->top == frame->base + 1 && builder->stack[frame->base].type == fn->return_type;
   if (!branch(builder)) return 0;
   merge_edges(&builder->pending.yes, returns.yes);
   merge_edges(&builder->pending.no, returns.no);
   return 1;
+}
+
+static int
+inline_call(struct builder *builder, const struct f_line_item *item, uint depth)
+{
+  const struct f_line *fn = item->i_FI_CALL.sym->function;
+  if (depth >= 8 || depth >= BIRD_FC_LOCALS || fn->len < 2 || fn->len > BIRD_FC_SLOTS ||
+      (item->flags & FIF_RECURSIVE)) return 0;
+
+  struct inline_frame frame = {};
+  if (!bind_arguments(builder, &frame, fn)) return 0;
+  struct inline_frame *caller = builder->frame;
+  builder->frame = &frame;
+  int result = inline_body(builder, fn, depth);
+  builder->frame = caller;
+  return result;
 }
 #endif
 
@@ -466,6 +591,14 @@ expression(struct builder *builder, const struct f_line *line, uint *pos, uint d
     return push(builder, (struct bird_fc_insn) { .op = FC_NOT, .left = value }, T_BOOL);
   }
 #ifdef CONFIG_FILTER_IR_OPT
+  case FI_VAR_GET: return local_value(builder, item->i_FI_VAR_GET.sym, 1);
+  case FI_VAR_SET: return local_value(builder, item->i_FI_VAR_SET.sym, 0);
+  case FI_VAR_INIT:
+    if (!builder->frame || builder->frame->limit == BIRD_FC_LOCALS ||
+        item->i_FI_VAR_INIT.sym->offset != builder->frame->limit) return 0;
+    builder->frame->limit++;
+    return local_value(builder, item->i_FI_VAR_INIT.sym, 0);
+  case FI_DIVIDE: return divide_constant(builder);
   case FI_CALL: return inline_call(builder, item, depth);
 #endif
   default: return 0;
@@ -608,6 +741,10 @@ fc_lower(struct config *cfg, struct filter *filter, struct fc_metadata *metadata
     return NULL;
 #endif
   }
+
+  /* The same capability gates the extended scalar opcodes and loops. */
+  for (uint pos = 0; pos < b.count; pos++)
+    if (b.code[pos].op >= FC_LOCAL) result.loops = 1;
 
   /* Account for the entire program before allocating from the linear pool.
    * Partial programs cannot be reclaimed until the configuration is freed. */

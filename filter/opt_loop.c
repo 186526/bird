@@ -68,7 +68,7 @@ static int
 call(struct loop_builder *builder, const struct f_line_item *item)
 {
   const struct f_line *fn = item->i_FI_CALL.sym->function;
-  if (builder->depth >= 4 || (item->flags & FIF_RECURSIVE) || fn->len < 2 ||
+  if (builder->depth >= 8 || (item->flags & FIF_RECURSIVE) || fn->len < 2 ||
       fn->items[fn->len - 1].fi_code != FI_RETURN || fn->return_type != T_INT ||
       builder->top <= fn->args)
     return 0;

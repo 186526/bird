@@ -84,9 +84,13 @@ The host discards reusable read results after edits and at branch joins.
 Only slot numbers enter the code cache. A reload supplies the current keys.
 
 The current lowering handles scalar arithmetic and comparisons, selected
-route fields, a prefix set, AS path length and endpoints, short argumentless
-functions and consecutive guard clauses. Complete top-level BGP path,
-community and integer edits use ordered host calls. The host accepts
+route fields, prefix sets, AS path length and endpoints. Small calls with
+integer or boolean arguments and locals can be expanded up to eight levels
+deep within the slot budget. Recursion and unsupported expressions retain
+the interpreter path. Integer guards share a result slot.
+
+Top-level BGP path, community and integer edits use ordered
+host calls. The host accepts
 `bgp_path.first` plus or minus a constant, including
 `100 + (bgp_path.first - 65000)`, with unsigned 32-bit arithmetic.
 A helper call can write a route, so plugins must preserve call order and
@@ -149,6 +153,8 @@ Linux user and network namespaces.
 
 ```sh
 python3 -B test/compiler.py --reloads 100
+python3 -B test/inline_args.py
+python3 -B test/constant_reload.py --rounds 100
 python3 -B test/probes.py
 python3 -B test/match_slots.py
 python3 -B test/protocol_edits.py
