@@ -24,7 +24,7 @@ struct fc_config {
   uint64_t bytecode;
   u64 native, ir;
   struct fc_metadata metadata;
-  struct filter *pending;
+  struct fc_program *pending, *tail;
   timer *retry;
   btime queue_deadline;
 };
@@ -236,9 +236,8 @@ submit_pending(struct config *cfg)
   struct fc_config *state = cfg->compiler;
   while (state->pending)
   {
-    struct fc_program *program = state->pending->program;
-    if (program && (!program->loops || (state->plugin->capabilities & BIRD_FC_CAP_LOOPS)) &&
-	!prepare_program(cfg, program, cfg->compiler_options ?: ""))
+    struct fc_program *program = state->pending;
+    if (!prepare_program(cfg, program, cfg->compiler_options ?: ""))
     {
       /* Retain just the config-owned cursor, never a queue of IR copies. */
       if (!state->retry)
@@ -250,8 +249,49 @@ submit_pending(struct config *cfg)
       if (!state->failed++)
 	log(L_WARN "Filter compiler queue timed out, using interpreter");
     }
-    state->pending = state->pending->next_root;
+    state->pending = program->next_pending;
+    program->next_pending = NULL;
   }
+  state->tail = NULL;
+  state->queue_deadline = 0;
+}
+
+static void
+queue_program(struct fc_program *program)
+{
+  struct fc_config *state = program->owner;
+  if (state->tail)
+    state->tail->next_pending = program;
+  else
+    state->pending = program;
+  state->tail = program;
+}
+
+static void
+schedule_programs(struct config *cfg, uint count)
+{
+  struct fc_config *state = cfg->compiler;
+  int defer = 0;
+#if defined(CONFIG_AUX_WORKERS) && defined(CONFIG_LLVM_AOT) && defined(CONFIG_FILTER_IR_OPT)
+  /* More than one full worker queue of cold policies can delay startup.
+   * An explicitly selected backend still requests eager compilation. */
+  defer = !cfg->compiler_name && cfg->compiler_mode == FC_ASYNC && count > 64;
+  if (defer)
+    state->retry = tm_new_init(&root_pool, retry_pending, cfg, 0, 0);
+#else
+  (void) count;
+#endif
+  for (struct filter *filter = cfg->filter_roots; filter; filter = filter->next_root)
+  {
+    struct fc_program *program = filter->program;
+    if (!program || (program->loops && !(state->plugin->capabilities & BIRD_FC_CAP_LOOPS)))
+      continue;
+    if (defer)
+      program->deferred = 1;
+    else
+      queue_program(program);
+  }
+  submit_pending(cfg);
 }
 
 void
@@ -274,17 +314,16 @@ fc_commit(struct config *cfg)
   if (name && cfg->compiler_mode != FC_OFF && !fc_load(state, name, opts))
     log(L_WARN "Cannot initialize filter compiler %s, using interpreter", name);
 #endif
+  uint count = 0;
   for (struct filter *f = cfg->filter_roots; f; f = f->next_root)
   {
     f->program = fc_lower(cfg, f, &state->metadata);
     if (!f->program) { state->skipped++; continue; }
     f->program->owner = state;
+    count++;
   }
   if (state->plugin)
-  {
-    state->pending = cfg->filter_roots;
-    submit_pending(cfg);
-  }
+    schedule_programs(cfg, count);
 }
 
 uint32_t
@@ -298,6 +337,14 @@ fc_run(const struct filter *filter, struct filter_state *fs, struct rte *route)
     return program->compiled->eval_one(program->compiled, &ctx);
   }
 #ifdef CONFIG_FILTER_IR_OPT
+  if (program->deferred)
+  {
+    program->deferred = 0;
+    queue_program(program);
+    timer *retry = program->owner->retry;
+    if (!tm_active(retry))
+      tm_start(retry, 0);
+  }
   struct fc_config *state = profile_state();
   if (state) ctx.ir_steps = &state->ir;
   return fc_interpret(&ctx);

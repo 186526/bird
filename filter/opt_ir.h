@@ -29,6 +29,8 @@ struct fc_program {
   struct f_opt_ir ir;
   struct bird_fc_compiled *compiled;
   struct fc_config *owner;
+  struct fc_program *next_pending;
+  int deferred;
   const struct f_line *root;
   const struct f_val **matches;
   uint32_t match_count;

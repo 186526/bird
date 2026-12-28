@@ -108,7 +108,16 @@ releasing temporary storage.
 
 ## Compilation and cache lifetime
 
-The host looks up cached objects at configuration activation. The key
+With workers and optimized IR enabled, the default asynchronous LLVM
+backend defers cache lookup and compilation when more than 64 filters
+lower to IR in a configuration. A filter's first evaluation schedules it
+once. The IR handles traffic until native code is ready. Unused filters
+therefore have no cache hits, misses or compiler diagnostics. Explicit
+`filter compiler "llvm-aot";` selection keeps eager preparation even for
+large configurations. Synchronous compilation also remains eager.
+Run `python3 -B test/deferred_compile.py` to verify this behavior.
+
+The host looks up cached objects when preparing a filter. The key
 includes the normalized instructions, filter name, plugin and ABI versions,
 options, build and target information. Scalar immediates and probe selectors
 are part of the instructions. Changing them invalidates the compiled code.
