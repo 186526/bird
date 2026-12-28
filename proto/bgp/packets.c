@@ -3178,37 +3178,46 @@ bgp_bmp_encode_rte(struct bgp_channel *c, byte *buf, byte *end, const net_addr *
 #endif /* CONFIG_BMP */
 
 
-static byte *
-bgp_create_update(struct bgp_channel *c, byte *buf)
+static inline struct bgp_write_state
+bgp_update_writer(struct bgp_channel *channel)
 {
-  struct bgp_proto *p = (void *) c->c.proto;
+  struct bgp_proto *peer = (void *) channel->c.proto;
+  return (struct bgp_write_state) {
+    .proto = peer,
+    .channel = channel,
+    .pool = tmp_linpool,
+    .mp_reach = (channel->afi != BGP_AF_IPV4) || channel->ext_next_hop,
+    .as4_session = peer->as4_session,
+    .add_path = channel->add_path_tx,
+    .llnh_format = channel->cf->llnh_format,
+    .mpls = channel->desc->mpls,
+  };
+}
+
+static byte *
+bgp_create_update(struct bgp_write_state *writer, byte *buf)
+{
+  struct bgp_proto *p = writer->proto;
+  struct bgp_channel *c = writer->channel;
   struct bgp_bucket *buck;
   byte *end = buf + (bgp_max_packet_length(p->conn) - BGP_HEADER_LENGTH);
   byte *res = NULL;
-
-again: ;
-
   struct lp_state tmpp;
+
+again:
   lp_save(tmp_linpool, &tmpp);
 
-  /* Initialize write state */
-  struct bgp_write_state s = {
-    .proto = p,
-    .channel = c,
-    .pool = tmp_linpool,
-    .mp_reach = (c->afi != BGP_AF_IPV4) || c->ext_next_hop,
-    .as4_session = p->as4_session,
-    .add_path = c->add_path_tx,
-    .llnh_format = c->cf->llnh_format,
-    .mpls = c->desc->mpls,
-  };
+  /* These two pointers belong to the previous bucket, including on retry
+   * after an oversized attribute list was converted to withdrawals. */
+  writer->mp_next_hop = NULL;
+  writer->mpls_labels = NULL;
 
   /* Try unreachable bucket */
   if ((buck = c->withdraw_bucket) && !bgp_bucket_empty(buck))
   {
-    res = (c->afi == BGP_AF_IPV4) && !c->ext_next_hop ?
-      bgp_create_ip_unreach(&s, buck, buf, end):
-      bgp_create_mp_unreach(&s, buck, buf, end);
+    res = !writer->mp_reach ?
+      bgp_create_ip_unreach(writer, buck, buf, end):
+      bgp_create_mp_unreach(writer, buck, buf, end);
 
     goto done;
   }
@@ -3226,9 +3235,9 @@ again: ;
       goto again;
     }
 
-    res = !s.mp_reach ?
-      bgp_create_ip_reach(&s, buck, buf, end):
-      bgp_create_mp_reach(&s, buck, buf, end);
+    res = !writer->mp_reach ?
+      bgp_create_ip_reach(writer, buck, buf, end):
+      bgp_create_mp_reach(writer, buck, buf, end);
 
     if (bgp_bucket_empty(buck))
       bgp_free_bucket(c, buck);
@@ -3261,6 +3270,7 @@ again: ;
   }
 
   /* No more prefixes to send */
+  lp_restore(tmp_linpool, &tmpp);
   return NULL;
 
 done:
@@ -3743,16 +3753,25 @@ struct bgp_tx_budget {
 #endif
 };
 
+#ifndef BGP_WRITE_KIB
+#define BGP_WRITE_KIB 8
+#endif
+_Static_assert(BGP_WRITE_KIB == 8 || BGP_WRITE_KIB == 16 ||
+               BGP_WRITE_KIB == 32 || BGP_WRITE_KIB == 48,
+               "BGP_WRITE_KIB must be 8, 16, 32 or 48");
+
 /* Combine complete UPDATEs for one TCP write without changing packet
  * boundaries, the channel's 16-message turn or the event's message budget. */
 static int
-bgp_send_updates(struct bgp_conn *conn, struct bgp_channel *channel, uint used, struct bgp_tx_budget *budget)
+bgp_send_updates(struct bgp_conn *conn, struct bgp_write_state *writer UNUSED,
+                 uint used, struct bgp_tx_budget *budget)
 {
 #ifndef CONFIG_BGP_OPTIMIZATIONS
   return bgp_send(conn, PKT_UPDATE, used);
 #else
   sock *sk = conn->sk;
-  const uint capacity = 2 * BGP_MAX_MESSAGE_LENGTH;
+  struct bgp_channel *channel = writer->channel;
+  const uint capacity = BGP_WRITE_KIB * 1024;
 
   if (conn->ext_messages || EMPTY_LIST(channel->bucket_queue))
     return bgp_send(conn, PKT_UPDATE, used);
@@ -3769,7 +3788,7 @@ bgp_send_updates(struct bgp_conn *conn, struct bgp_channel *channel, uint used, 
       break;
 
     byte *next = sk->tbuf + used;
-    byte *end = bgp_create_update(channel, next + BGP_HEADER_LENGTH);
+    byte *end = bgp_create_update(writer, next + BGP_HEADER_LENGTH);
     if (!end)
       break;
 
@@ -3868,9 +3887,10 @@ bgp_fire_tx(struct bgp_conn *conn, struct bgp_tx_budget *budget)
     }
     else if (s & (1 << PKT_UPDATE))
     {
-      end = bgp_create_update(c, pkt);
+      struct bgp_write_state writer = bgp_update_writer(c);
+      end = bgp_create_update(&writer, pkt);
       if (end)
-	return bgp_send_updates(conn, c, end - buf, budget);
+	return bgp_send_updates(conn, &writer, end - buf, budget);
 
       /* No update to send, perhaps we need to send End-of-RIB or EoRR */
       c->packets_to_send = 0;
