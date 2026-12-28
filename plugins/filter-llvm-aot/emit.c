@@ -285,8 +285,10 @@ emit_object(const struct backend *backend, const struct f_opt_ir *ir, const char
   char *error = NULL;
   int result = -1;
   if (LLVMGetTargetFromTriple(triple, &target, &error)) goto done;
+  LLVMCodeGenOptLevel level = !strcmp(backend->pipeline, "default<O3>") ?
+    LLVMCodeGenLevelAggressive : LLVMCodeGenLevelDefault;
   LLVMTargetMachineRef machine = LLVMCreateTargetMachine(target, triple, "generic", "",
-      LLVMCodeGenLevelDefault, LLVMRelocPIC, LLVMCodeModelDefault);
+      level, LLVMRelocPIC, LLVMCodeModelDefault);
   if (!machine) goto done;
 
   struct emitter gen = { .context = LLVMContextCreate(), .ir = ir };

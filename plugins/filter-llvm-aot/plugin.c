@@ -211,7 +211,7 @@ init(const struct bird_fc_host_api *host, const char *options)
   struct llvm_instance *compiler = calloc(1, sizeof(*compiler));
   if (!compiler) return NULL;
   compiler->target.host = host;
-  compiler->target.pipeline = !strcmp(options, "opt-level=3") ? "default<O3>" : "default<O2>";
+  compiler->target.pipeline = !strcmp(options, "opt-level=2") ? "default<O2>" : "default<O3>";
   atomic_init(&compiler->cpu_us, 0);
   atomic_init(&compiler->peak_kib, 0);
   atomic_init(&compiler->jobs, 0);
@@ -221,6 +221,6 @@ init(const struct bird_fc_host_api *host, const char *options)
 const struct bird_fc_plugin bird_fc_plugin_v1 = {
   BIRD_FC_ABI_VERSION, sizeof(struct bird_fc_plugin),
   BIRD_FC_CAP_AOT | BIRD_FC_CAP_BATCH_CORO | BIRD_FC_CAP_LOOPS,
-  "llvm-aot", "1.4-" LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
+  "llvm-aot", "1.4-o3-" LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
   init, compile, load, free
 };

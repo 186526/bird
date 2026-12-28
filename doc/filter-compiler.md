@@ -22,12 +22,13 @@ directories, symlinks and writable cache entries are rejected. Keep the
 parent directories private as well. A plugin executes native code with the
 daemon's privileges. Only install trusted plugins.
 
-The default configuration selects LLVM with asynchronous compilation.
-These global statements explicitly select the backend and request O3
-instead of the default O2.
+The default configuration selects asynchronous LLVM compilation with the
+O3 pass pipeline and aggressive machine code generation. Use the following
+global statements for O2 with default machine code generation. Changing the
+optimization level selects a separate cache entry.
 
 ```bird
-filter compiler "llvm-aot" options "opt-level=3";
+filter compiler "llvm-aot" options "opt-level=2";
 filter compiler mode async;
 ```
 
