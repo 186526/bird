@@ -375,12 +375,51 @@ inline_cases(struct builder *builder, const struct f_line *fn)
   return 0;
 }
 
+/* A classified large community takes one field from a constant-return
+ * case function. Keep the selector and trees in the current configuration. */
+static int
+case_community(struct builder *builder, const struct f_line *line, uint *pos)
+{
+  const struct f_line_item *items = line->items + *pos;
+  if (line->len - *pos < 9 || items[0].fi_code != FI_CONSTANT ||
+      items[0].i_FI_CONSTANT.val.type != T_ROUTE || items[0].i_FI_CONSTANT.val.val.rte ||
+      items[1].fi_code != FI_EA_GET || items[1].i_FI_EA_GET.da.f_type != T_LCLIST ||
+      items[2].fi_code != FI_CONSTANT || items[2].i_FI_CONSTANT.val.type != T_INT ||
+      items[3].fi_code != FI_CONSTANT || items[3].i_FI_CONSTANT.val.type != T_VOID ||
+      items[4].fi_code != FI_CALL || (items[4].flags & FIF_RECURSIVE) ||
+      items[5].fi_code != FI_CONSTANT || items[5].i_FI_CONSTANT.val.type != T_INT ||
+      items[6].fi_code != FI_LC_CONSTRUCT || items[7].fi_code != FI_LCLIST_ADD_LC ||
+      items[8].fi_code != FI_EA_SET || items[8].i_FI_EA_SET.da.f_type != T_LCLIST ||
+      items[8].i_FI_EA_SET.da.ea_code != items[1].i_FI_EA_GET.da.ea_code)
+    return 0;
+
+  const struct f_line *fn = items[4].i_FI_CALL.sym->function;
+  if (fn->args || fn->vars || fn->return_type != T_INT || fn->len > BIRD_FC_SLOTS) return 0;
+  uint count = builder->count, cases = builder->case_count, top = builder->top;
+  int complete = inline_cases(builder, fn);
+  builder->count = count;
+  builder->top = top;
+  if (!complete)
+  {
+    builder->case_count = cases;
+    return 0;
+  }
+  builder->edits[builder->edit_count] = (struct fc_edit) {
+    .target = items + 8, .operation = FI_LCLIST_ADD_LC, .asn = items[2].i_FI_CONSTANT.val.val.i,
+    .case_selector = builder->code[builder->stack[top].index].imm,
+    .data2 = items[5].i_FI_CONSTANT.val.val.i
+  };
+  *pos += 8;
+  return 1;
+}
+
 static int
 emit_edit(struct builder *builder, const struct f_line *line, uint *pos)
 {
   if (has_edges(builder) || builder->count == BIRD_FC_SLOTS ||
       builder->edit_count == BIRD_FC_SLOTS ||
-      !fc_parse_edit(line, pos, &builder->edits[builder->edit_count]))
+      (!fc_parse_edit(line, pos, &builder->edits[builder->edit_count]) &&
+       !case_community(builder, line, pos)))
     return 0;
 
   uint id = APPLY_EDIT | (builder->edit_count++ << 8);

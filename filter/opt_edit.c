@@ -152,6 +152,8 @@ static lcomm
 large_community(struct f_eval_ctx *ctx, const struct fc_edit *edit)
 {
   if (edit->operand) return edit->operand->val.lc;
+  if (edit->case_selector)
+    return (lcomm) { edit->asn, fc_read(ctx, edit->case_selector), edit->data2 };
   const adata *path = read_data(ctx, edit->path_code);
   uint last = 0;
 #ifdef CONFIG_FAST_HELPERS

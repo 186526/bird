@@ -10,6 +10,7 @@ struct fc_edit {
   const struct f_line_item *target;
   const struct f_val *operand;
   uint32_t operation, asn, data1, path_code, offset;
+  uint32_t case_selector, data2;
 };
 
 int fc_parse_edit(const struct f_line *line, uint32_t *pos, struct fc_edit *edit);
