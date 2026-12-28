@@ -98,9 +98,12 @@ def stop(proc):
     check(proc.returncode == 0, f"daemon exited with status {proc.returncode}")
 
 
-def start(root, tmp, cache, config):
-    control = tmp / "ctl"
+def start(root, tmp, cache, config, *, scalar_only=False):
+    # Absolute names of isolated builds can exceed sockaddr_un.sun_path.
+    control = os.path.relpath(tmp / "ctl") if tmp.is_relative_to(Path.cwd()) else tmp / "ctl"
     env = dict(os.environ, BIRD_FC_DIR=str(root / "obj/plugins"), BIRD_FC_CACHE=str(cache))
+    if scalar_only:
+        env["BIRD_FC_NO_BATCH"] = "1"
     daemon = [root / "bird", "-fc", config, "-s", control, "-P", tmp / "pid"]
 
     def command(query):

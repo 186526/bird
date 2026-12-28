@@ -41,8 +41,10 @@ def open_daemon(stack, spec, text, args):
     name, mode, root = spec.split(":", 2)
     directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
     config = directory / "bird.conf"
-    config.write_text(f"filter compiler mode {mode};\n" + text)
-    proc, command = start(Path(root).resolve(), directory, directory / "fc", config)
+    settings = "sync" if mode in ("scalar", "batch") else mode
+    config.write_text(f"filter compiler mode {settings};\n" + text)
+    proc, command = start(Path(root).resolve(), directory, directory / "fc", config,
+                          scalar_only=mode == "scalar")
     stack.callback(stop, proc)
     wait_ready(proc, directory / "ctl")
     for _ in range(250):
@@ -54,12 +56,16 @@ def open_daemon(stack, spec, text, args):
     return name, proc, command
 
 
-def verify_compiler(state, expected_filters, evaluations):
+def verify_compiler(state, expected_filters, evaluations, mode):
     loaded = re.search(r"Filter compiler: llvm-aot, loaded (\d+), .*failed (\d+),", state)
     check(loaded and int(loaded[1]) >= expected_filters and not int(loaded[2]), state)
     usage = re.search(r"Filter calls: (\d+), batches (\d+), fallbacks (\d+)", state)
     check(usage, state)
     calls, batches, fallbacks = map(int, usage.groups())
+    if mode == "scalar":
+        check(not batches, f"scalar variant ran {batches} batches")
+    if mode == "batch":
+        check(batches, "batch variant never batched any routes")
     # A batch can account for up to BIRD_FC_WIDTH individual routes.
     check(calls + batches <= evaluations <= calls + 16 * batches and not fallbacks,
           (evaluations, usage[0]))
@@ -82,7 +88,7 @@ def sample(daemon, query, args):
 
 
 def warmup(command, pos, count, mode):
-    if mode != "sync":
+    if mode not in ("sync", "scalar", "batch"):
         return run_query(command, pos, count)
 
     def dispatches():
@@ -127,7 +133,8 @@ def summarize(rows, predicates, repeat):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", default=SUITE)
-    parser.add_argument("--variant", action="append", required=True, metavar="NAME:MODE:BUILD")
+    parser.add_argument("--variant", action="append", required=True, metavar="NAME:MODE:BUILD",
+                        help="Use scalar and batch to compare the same LLVM build with batching off/on")
     parser.add_argument("--routes", type=int, default=50000)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--repeat", type=int, default=3)
@@ -150,8 +157,8 @@ def main():
     # Each predicate has one untimed warmup query and one query per round.
     evaluations = len(filters.TESTS) * args.routes * (1 + args.repeat * args.rounds)
     for name, state in counters.items():
-        if variants[name]["mode"] == "sync":
-            verify_compiler(state, len(filters.TESTS), evaluations)
+        if variants[name]["mode"] in ("sync", "scalar", "batch"):
+            verify_compiler(state, len(filters.TESTS), evaluations, variants[name]["mode"])
         times = [row for row in rows if row["build"] == name]
         medians[name], turns[name], totals[name] = summarize(times, filters.TESTS, args.repeat)
     args.out.write_text(json.dumps(dict(samples=rows, medians=medians, counters=counters,

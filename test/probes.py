@@ -14,6 +14,8 @@ PREDICATES = {
     "probe_first": ("bgp_path.first = 4200000000", {1, 3}),
     "probe_missing": ("bgp_path.first = 0", {0, 2}),
     "probe_path": ("defined(bgp_path)", {1, 3}),
+    "probe_repeated": ("bgp_path.len > 0 && bgp_path.first = 4200000000 && bgp_path.last = 64512", {1}),
+    "probe_negative": ("!defined(bgp_path) && bgp_path.len = 0", {0, 2}),
     "probe_pair": ("(64512,19) ~ bgp_community", {1, 3}),
     "probe_large": ("(64512,1,19) ~ bgp_large_community", {1, 3}),
     "probe_collision": ("(64512,1,20) ~ bgp_large_community", set()),

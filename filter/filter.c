@@ -292,6 +292,9 @@ fc_store_edit(struct f_eval_ctx *ctx, const struct f_line_item *item, uintptr_t 
   eattr *result = ea_set_attr(state->eattrs, state->pool, attr.ea_code, attr.flags, attr.type, value);
   result->fresh = result->originated = 1;
   ctx->edited = *state->eattrs;
+#ifdef CONFIG_FAST_HELPERS
+  ctx->attr_key = 0;
+#endif
   ctx->route = *state->rte;
 }
 

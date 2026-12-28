@@ -679,6 +679,23 @@ case_value(struct f_eval_ctx *ctx, uint id)
   bug("Incomplete integer case");
 }
 
+/* A probe followed by a match, or successive iterator steps, reads the
+ * same immutable attribute. Cache absence as well as a successful lookup. */
+static inline const eattr *
+read_attr(struct f_eval_ctx *ctx, uint id)
+{
+  uint code = (id >> 8) & EA_CODE_MASK;
+#ifdef CONFIG_FAST_HELPERS
+  if (ctx->attr_key == code + 1)
+    return ctx->last_attr;
+  ctx->attr_key = code + 1;
+  ctx->last_attr = ea_find(ctx->edited ?: ctx->route->attrs->eattrs, code);
+  return ctx->last_attr;
+#else
+  return ea_find(ctx->edited ?: ctx->route->attrs->eattrs, code);
+#endif
+}
+
 uint64_t
 fc_probe(struct f_eval_ctx *ctx, uint32_t id)
 {
@@ -687,7 +704,7 @@ fc_probe(struct f_eval_ctx *ctx, uint32_t id)
   if ((id & 255) == READ_DEFINED)
     return ea_presence_mask(list);
 #endif
-  const eattr *attr = ea_find(list, (id >> 8) & EA_CODE_MASK);
+  const eattr *attr = read_attr(ctx, id);
   if (!attr) return 0;
   if ((id & 255) == READ_FIRST)
   {
@@ -729,7 +746,7 @@ fc_read(struct f_eval_ctx *ctx, uint32_t id)
   case SA_WEIGHT: return attrs->nh.weight + 1;
   }
 
-  const eattr *attr = ea_find(ctx->edited ?: attrs->eattrs, (id >> 8) & EA_CODE_MASK);
+  const eattr *attr = read_attr(ctx, id);
   if (kind >= READ_MATCH) return list_match(ctx, attr, id);
   if (kind == READ_DEFINED) return attr && attr->u.ptr != &null_adata;
   const adata *data = attr ? attr->u.ptr : &null_adata;

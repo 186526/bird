@@ -20,7 +20,7 @@ struct fc_config {
   void *handle, *instance;
   uint refs, active, hits, loaded, missed, failed, skipped;
   u64 calls, batches, fallbacks;
-  int profile;
+  int profile, scalar_only;
   uint64_t bytecode;
   u64 native, ir;
   struct fc_metadata metadata;
@@ -263,6 +263,7 @@ fc_commit(struct config *cfg)
   if (!state) return;
   state->refs = state->active = 1;
   state->profile = profile;
+  state->scalar_only = getenv("BIRD_FC_NO_BATCH") != NULL;
   if (!cfg->filter_roots) return;
 #ifdef CONFIG_FILTER_COMPILER
   const char *opts = cfg->compiler_options ?: "";
@@ -311,7 +312,8 @@ fc_can_batch(const struct filter *filter)
 #ifdef CONFIG_FILTER_BATCH
   if (!filter || filter == FILTER_REJECT || !filter->program) return 0;
   const struct fc_program *program = filter->program;
-  return program->pure && program->compiled && program->compiled->eval_batch;
+  return program->pure && program->compiled && program->compiled->eval_batch &&
+    !program->owner->scalar_only;
 #else
   (void) filter;
   return 0;

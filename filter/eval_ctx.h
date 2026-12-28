@@ -12,6 +12,9 @@ struct f_eval_ctx {
   struct ea_list *edited;
   uint iterator_pos, iterator_value;
 #ifdef CONFIG_FAST_HELPERS
+  /* Attribute codes are 16-bit. Zero means no lookup, including after edits. */
+  uint attr_key;
+  const struct eattr *last_attr;
   struct f_path_cache path;
   struct { adata *data; uint capacity; } scratch;
 #endif
