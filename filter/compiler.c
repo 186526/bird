@@ -388,6 +388,11 @@ fc_batch(const struct filter *filter, struct rte **routes, uint32_t count, uint3
     contexts[pos] = (struct f_eval_ctx) { .route = routes[pos], .program = program };
     refs[pos] = contexts + pos;
   }
+#ifdef BIRD_FC_HOST_PREFETCH
+  for (uint target = 0; target < program->prefetch_count; target++)
+    for (uint pos = 0; pos < count; pos++)
+      __builtin_prefetch(fc_prefetch(refs[pos], program->prefetch_ids[target]), 0, 2);
+#endif
   size_t done = code->eval_batch(code, refs, count, results);
   if (done > count) return 0;
   for (uint pos = 0; pos < done; pos++)

@@ -831,6 +831,32 @@ select_probes(struct builder *builder)
 }
 #endif
 
+#ifdef BIRD_FC_HOST_PREFETCH
+/* Different attribute codes and constants can target the very same
+ * EA list. Prefix tries and live ROA tables still need their own keys. */
+static uint
+plan_prefetch(const struct builder *builder, uint *ids)
+{
+  uint count = 0;
+  for (uint pos = 0; pos < builder->count; pos++)
+  {
+    const struct bird_fc_insn *op = builder->code + pos;
+    if (op->op != FC_READ) continue;
+    uint id = op->imm;
+    if ((id & 255) == READ_CASE)
+      id = builder->cases[(id >> 8) & 255].selector;
+    uint kind = id & 255;
+    if (kind != READ_LENGTH && kind != READ_PREFIX && kind != READ_ROA)
+      id = (id >> 8) ? 256 : 0;
+
+    uint index = 0;
+    while (index < count && ids[index] != id) index++;
+    if (index == count) ids[count++] = id;
+  }
+  return count;
+}
+#endif
+
 struct fc_program *
 fc_lower(struct config *cfg, struct filter *filter, struct fc_metadata *metadata)
 {
@@ -860,6 +886,12 @@ fc_lower(struct config *cfg, struct filter *filter, struct fc_metadata *metadata
   uint bytes = sizeof(result) + b.count * sizeof(*b.code) +
     b.match_count * sizeof(*b.matches) + b.case_count * sizeof(*b.cases) +
     b.edit_count * sizeof(*b.edits) + b.check_count * sizeof(*b.checks);
+#ifdef BIRD_FC_HOST_PREFETCH
+  uint ids[BIRD_FC_SLOTS];
+  result.prefetch_count = result.pure && !b.edit_count ? plan_prefetch(&b, ids) : 0;
+  uint prefetch_bytes = result.prefetch_count * sizeof(*ids);
+  bytes += prefetch_bytes;
+#endif
   if (bytes > FC_METADATA_LIMIT - metadata->bytes)
   {
     metadata->declined++;
@@ -871,6 +903,10 @@ fc_lower(struct config *cfg, struct filter *filter, struct fc_metadata *metadata
   select_probes(&b);
 #endif
   struct fc_program *program = lp_alloc(cfg->mem, sizeof(*program));
+#ifdef BIRD_FC_HOST_PREFETCH
+  if (prefetch_bytes)
+    result.prefetch_ids = memcpy(lp_alloc(cfg->mem, prefetch_bytes), ids, prefetch_bytes);
+#endif
   struct bird_fc_insn *code = lp_alloc(cfg->mem, b.count * sizeof(*code));
   memcpy(code, b.code, b.count * sizeof(*code));
   if (b.check_count)

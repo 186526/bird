@@ -218,9 +218,15 @@ init(const struct bird_fc_host_api *host, const char *options)
   return compiler;
 }
 
+#if defined(BIRD_FC_HOST_PREFETCH) || defined(BIRD_FC_NO_PREFETCH)
+#define FC_CODE_VERSION "1.5-single-loop-"
+#else
+#define FC_CODE_VERSION "1.4-o3-"
+#endif
+
 const struct bird_fc_plugin bird_fc_plugin_v1 = {
   BIRD_FC_ABI_VERSION, sizeof(struct bird_fc_plugin),
   BIRD_FC_CAP_AOT | BIRD_FC_CAP_BATCH_CORO | BIRD_FC_CAP_LOOPS,
-  "llvm-aot", "1.4-o3-" LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
+  "llvm-aot", FC_CODE_VERSION LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
   init, compile, load, free
 };

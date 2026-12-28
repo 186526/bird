@@ -44,6 +44,10 @@ struct fc_program {
   uint32_t resume_pc;
   int pure;
   int loops;
+#ifdef BIRD_FC_HOST_PREFETCH
+  uint32_t prefetch_count;
+  const uint32_t *prefetch_ids;
+#endif
 };
 
 enum fc_iterator_read { FC_NEXT_PATH = 115, FC_NEXT_PAIR, FC_ITER_VALUE };

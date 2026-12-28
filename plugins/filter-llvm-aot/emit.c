@@ -236,7 +236,12 @@ emit_batch(struct emitter *gen)
   LLVMValueRef empty = LLVMBuildICmp(builder, LLVMIntEQ, LLVMGetParam(fn, 1), word(gen, 0), "empty");
   LLVMBuildCondBr(builder, empty, done, start);
   LLVMPositionBuilderAtEnd(builder, start);
+#if defined(BIRD_FC_HOST_PREFETCH) || defined(BIRD_FC_NO_PREFETCH)
+  LLVMBuildBr(builder, run);
+  LLVMPositionBuilderAtEnd(builder, run);
+#else
   emit_batch_loop(gen, fn, run, 1);
+#endif
   emit_batch_loop(gen, fn, done, 0);
   LLVMBuildRetVoid(builder);
 }

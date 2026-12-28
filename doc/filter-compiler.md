@@ -107,6 +107,11 @@ element count of at most 16 and an output array. Return the number of
 completed leading entries and leave remaining contexts untouched. The
 LLVM backend generates a prefetch loop followed by an evaluation loop in
 route order. Empty batches return without accessing the context array.
+For a clean build, add `-DBIRD_FC_HOST_PREFETCH` to the compiler command
+to combine requests for the same attribute list on the host, or
+`-DBIRD_FC_NO_PREFETCH` to omit the plugin prefetch loop entirely.
+Both single-loop builds have a separate code cache version from the
+two-loop build. `BIRD_FC_NO_BATCH=1` forces scalar evaluation.
 BIRD uses batches on eligible BGP updates, BGP import and export reloads
 and route queries. Only independent filters with complete verdicts are
 eligible. Damping, route limits and multiple import paths restrict reload
