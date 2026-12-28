@@ -289,7 +289,7 @@ def predicates(root, tmp, plugin, mode):
             config.write_text(config.read_text().replace("[4200000000]", "[64513]"))
             check("Reconfigured" in command("configure"), "set reload failed")
             memory = command("show memory")
-            check(f"hits {compiled - 1}," in memory, memory)
+            check(f"hits {compiled}, misses 0," in memory, memory)
             result = command("show route filter endpoints")
             check("/25" in result and "/24" not in result, result)
     finally:

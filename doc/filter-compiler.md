@@ -96,8 +96,15 @@ releasing temporary storage.
 ## Compilation and cache lifetime
 
 The host looks up cached objects at configuration activation. The key
-includes the normalized instructions, filter name, referenced prefix
-set, plugin and ABI versions, options, build and target information.
+includes the normalized instructions, filter name, plugin and ABI versions,
+options, build and target information. Scalar immediates and probe selectors
+are part of the instructions. Changing them invalidates the compiled code.
+Helper IDs select prefix sets, ASN sets, path masks, case tables, ROA checks
+and edits from the active configuration. Replacing those values with the
+same instruction stream reuses code, including on undo. The host still
+compares the complete filters when deciding which routes to refresh.
+A backend specializing on helper payloads would need a new ABI and cache
+key. Run `python3 -B test/constant_reload.py` to check both paths.
 The LLVM plugin runs `bird-llvm-compile` to generate position-independent
 code with the LLVM C API and uses LLD to link a shared object. An appended
 SHA-256 checksum detects corruption and object mix-ups. It does not
