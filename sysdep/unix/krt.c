@@ -327,43 +327,63 @@ krt_learn_alien_attr(struct channel *c, rte *e)
   e->attrs = rta_lookup(e->attrs);
 }
 
+/*
+ * A single sorted list already has the form used by rta_lookup(). Compare
+ * every rta_same() field, including the metric in eattrs, against the first
+ * learned route. Chained and unsorted attributes need normal processing.
+ */
+static inline int
+krt_learn_unchanged(struct channel *channel, rta *known, rta *incoming)
+{
+  ea_list *attrs = incoming->eattrs;
+  return attrs && !attrs->next && (attrs->flags & EALF_SORTED) &&
+    known->pref == channel->preference &&
+    known->source == incoming->source &&
+    known->scope == incoming->scope &&
+    known->dest == incoming->dest &&
+    known->igp_metric == incoming->igp_metric &&
+    known->hostentry == incoming->hostentry &&
+    ipa_equal(known->from, incoming->from) &&
+    nexthop_same(&known->nh, &incoming->nh) &&
+    ea_same(known->eattrs, attrs);
+}
+
 /* Called when alien route is discovered during scan */
 static void
 krt_learn_scan(struct krt_proto *p, rte *e)
 {
   net *n0 = e->net;
   net *n = net_get(p->krt_table, n0->n.addr);
-  rte *m, **mm;
+  rte *m = n->routes, **mm;
+
+  if (m && krt_learn_unchanged(p->p.main_channel, m->attrs, e->attrs))
+    goto seen;
 
   krt_learn_alien_attr(p->p.main_channel, e);
-
   for(mm=&n->routes; m = *mm; mm=&m->next)
     if (krt_same_key(m, e))
       break;
   if (m)
     {
       if (krt_uptodate(m, e))
-	{
-	  krt_trace_in_rl(&rl_alien, p, e, "[alien] seen");
-	  rte_free(e);
-	  m->pflags |= KRT_REF_SEEN;
-	}
-      else
-	{
-	  krt_trace_in(p, e, "[alien] updated");
-	  *mm = m->next;
-	  rte_free(m);
-	  m = NULL;
-	}
+	goto seen;
+
+      krt_trace_in(p, e, "[alien] updated");
+      *mm = m->next;
+      rte_free(m);
     }
   else
     krt_trace_in(p, e, "[alien] created");
-  if (!m)
-    {
-      e->next = n->routes;
-      n->routes = e;
-      e->pflags |= KRT_REF_SEEN;
-    }
+
+  e->next = n->routes;
+  n->routes = e;
+  e->pflags |= KRT_REF_SEEN;
+  return;
+
+seen:
+  krt_trace_in_rl(&rl_alien, p, e, "[alien] seen");
+  rte_free(e);
+  m->pflags |= KRT_REF_SEEN;
 }
 
 static void
@@ -444,10 +464,15 @@ static void
 krt_learn_async(struct krt_proto *p, rte *e, int new)
 {
   net *n0 = e->net;
-  net *n = net_get(p->krt_table, n0->n.addr);
+  net *n = new ? net_get(p->krt_table, n0->n.addr) : net_find(p->krt_table, n0->n.addr);
   rte *g, **gg, *best, **bestp, *old_best;
 
-  krt_learn_alien_attr(p->p.main_channel, e);
+  if (!n)
+    goto missing;
+
+  /* Withdrawals only need the key, never a cached attribute reference. */
+  if (new)
+    krt_learn_alien_attr(p->p.main_channel, e);
 
   old_best = n->routes;
   for(gg=&n->routes; g = *gg; gg = &g->next)
@@ -473,14 +498,11 @@ krt_learn_async(struct krt_proto *p, rte *e, int new)
       e->next = n->routes;
       n->routes = e;
     }
-  else if (!g)
-    {
-      krt_trace_in(p, e, "[alien async] delete failed");
-      rte_free(e);
-      return;
-    }
   else
     {
+      if (!g)
+	goto missing;
+
       krt_trace_in(p, e, "[alien async] removed");
       *gg = g->next;
       rte_free(e);
@@ -515,6 +537,11 @@ krt_learn_async(struct krt_proto *p, rte *e, int new)
       else
 	krt_learn_announce_delete(p, n);
     }
+  return;
+
+missing:
+  krt_trace_in(p, e, "[alien async] delete failed");
+  rte_free(e);
 }
 
 static void
@@ -725,14 +752,11 @@ krt_init_scan(struct krt_proto *p)
 }
 
 static void
-krt_prune(struct krt_proto *p)
+krt_install_missing(struct krt_proto *p, struct rtable *table)
 {
-  struct rtable *t = p->p.main_channel->table;
-
-  KRT_TRACE(p, D_EVENTS, "Pruning table %s", t->name);
-  FIB_WALK(&t->fib, net, n)
+  FIB_WALK(&table->fib, net, n)
   {
-    if (p->ready && krt_is_installed(p, n) && !bmap_test(&p->seen_map, n->routes->id))
+    if (krt_is_installed(p, n) && !bmap_test(&p->seen_map, n->routes->id))
     {
       rte *rt_free = NULL;
       rte *new = krt_export_net(p, n, &rt_free);
@@ -750,6 +774,16 @@ krt_prune(struct krt_proto *p)
     }
   }
   FIB_WALK_END;
+}
+
+static void
+krt_prune(struct krt_proto *p)
+{
+  struct channel *channel = p->p.main_channel;
+
+  KRT_TRACE(p, D_EVENTS, "Pruning table %s", channel->table->name);
+  if (p->ready && channel->stats.exp_routes)
+    krt_install_missing(p, channel->table);
 
 #ifdef KRT_ALLOW_LEARN
   if (KRT_CF->learn)
