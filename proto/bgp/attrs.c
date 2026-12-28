@@ -2390,6 +2390,10 @@ bgp_origin_lookup(struct bgp_proto *peer, struct bgp_channel *channel, rte *rout
 #ifndef CONFIG_BGP_OPTIMIZATIONS
   return NULL;
 #else
+#ifdef BGP_REFEED_BYPASS
+  if ((channel->c.export_state == ES_FEEDING) && channel->c.refeeding)
+    return NULL;
+#endif
   struct proto *source = route->src->proto;
   rta *attrs = route->attrs;
   if (!rta_is_cached(attrs) || (attrs->uc < 2) || (source->proto_state != PS_UP) ||
@@ -2407,9 +2411,6 @@ bgp_origin_lookup(struct bgp_proto *peer, struct bgp_channel *channel, rte *rout
   else if (attrs->source != RTS_STATIC)
     return NULL;
 
-  if (bgp_find_attr(attrs->eattrs, BA_AIGP) || bgp_find_attr(attrs->eattrs, BA_MPLS_LABEL_STACK))
-    return NULL;
-
   if (!channel->origins)
     channel->origins = mb_allocz(channel->pool, BGP_ORIGIN_SLOTS * sizeof(*channel->origins));
 
@@ -2422,6 +2423,10 @@ bgp_origin_lookup(struct bgp_proto *peer, struct bgp_channel *channel, rte *rout
       (slot->bucket && bgp_bucket_empty(slot->bucket)) ||
       (slot->generation != source->last_state_change) || (slot->interface != interface))
   {
+    /* A pinned immutable RTA has passed both checks at insertion. */
+    if (bgp_find_attr(attrs->eattrs, BA_AIGP) || bgp_find_attr(attrs->eattrs, BA_MPLS_LABEL_STACK))
+      return NULL;
+
     bgp_forget_origin(slot);
     slot->generation = source->last_state_change;
     slot->interface = interface;
