@@ -447,6 +447,8 @@ struct bgp_channel {
 
   /* Rest are zeroed when down */
   pool *pool;
+  struct bgp_origin_slot *origins;
+  u64 origin_hits, origin_lookups;
   HASH(struct bgp_bucket) bucket_hash;	/* Hash table of route buckets */
   struct bgp_bucket *withdraw_bucket;	/* Withdrawn routes */
   list bucket_queue;			/* Queue of buckets to send (struct bgp_bucket) */
@@ -487,6 +489,7 @@ struct bgp_bucket {
   struct bgp_bucket *next;		/* Node in bucket hash table */
   list prefixes;			/* Prefixes in this bucket (struct bgp_prefix) */
   u32 hash;				/* Hash over extended attributes */
+  u16 origin_slot;                     /* One-based reverse index, zero if unbound */
 #ifdef CONFIG_BGP_OPTIMIZATIONS
   struct bgp_encode_job *encode_job;
   byte *encoded;
@@ -713,6 +716,8 @@ int bgp_encode_bucket(struct bgp_write_state *s, struct bgp_bucket *bucket, byte
 ea_list * bgp_decode_attrs(struct bgp_parse_state *s, byte *data, uint len);
 void bgp_finish_attrs(struct bgp_parse_state *s, rta *a);
 
+void bgp_clear_origins(struct bgp_channel *c);
+uint bgp_origin_bytes(struct bgp_channel *c);
 void bgp_init_bucket_table(struct bgp_channel *c);
 void bgp_free_bucket_table(struct bgp_channel *c);
 void bgp_free_bucket(struct bgp_channel *c, struct bgp_bucket *b);

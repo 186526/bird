@@ -1814,6 +1814,48 @@ bgp_encode_bucket(struct bgp_write_state *s, struct bgp_bucket *bucket, byte *bu
   return len;
 }
 
+/* Pinned identities are valid only while their bucket is queued. A collision
+ * evicts the old mapping, never a prefix. Channel restart and reconfiguration
+ * destroy the whole index before the outgoing session can be reused. */
+#define BGP_ORIGIN_SLOTS 256
+struct bgp_origin_slot {
+  rta *attrs;
+  struct rte_src *source;
+  struct bgp_bucket *bucket;
+  btime generation;
+  uint interface;
+};
+
+uint
+bgp_origin_bytes(struct bgp_channel *channel)
+{
+  return channel->origins ? BGP_ORIGIN_SLOTS * sizeof(*channel->origins) : 0;
+}
+
+static inline void
+bgp_forget_origin(struct bgp_origin_slot *slot)
+{
+  if (!slot->bucket)
+    return;
+
+  slot->bucket->origin_slot = 0;
+  rt_unlock_source(slot->source);
+  rta_free(slot->attrs);
+  *slot = (struct bgp_origin_slot) {};
+}
+
+void
+bgp_clear_origins(struct bgp_channel *channel)
+{
+  if (!channel->origins)
+    return;
+
+  for (uint index = 0; index < BGP_ORIGIN_SLOTS; index++)
+    bgp_forget_origin(&channel->origins[index]);
+  mb_free(channel->origins);
+  channel->origins = NULL;
+}
+
 void
 bgp_init_bucket_table(struct bgp_channel *c)
 {
@@ -1826,6 +1868,7 @@ bgp_init_bucket_table(struct bgp_channel *c)
 void
 bgp_free_bucket_table(struct bgp_channel *c)
 {
+  bgp_clear_origins(c);
   HASH_FREE(c->bucket_hash);
 
   struct bgp_bucket *b;
@@ -1915,6 +1958,8 @@ bgp_get_withdraw_bucket(struct bgp_channel *c)
 void
 bgp_free_bucket(struct bgp_channel *c, struct bgp_bucket *b)
 {
+  if (b->origin_slot)
+    bgp_forget_origin(&c->origins[b->origin_slot - 1]);
   rem_node(&b->send_node);
   HASH_REMOVE2(c->bucket_hash, RBH, c->pool, b);
   bgp_dispose_bucket(b);
@@ -2282,6 +2327,85 @@ bgp_update_attrs(struct bgp_proto *p, struct bgp_channel *c, rte *e, ea_list *at
   return bgp_export_attrs(&s, attrs);
 }
 
+/* Only cache shared unicast attributes after export filtering. In particular,
+ * a direct BGP source can change the next hop when its interface changes.
+ * Restrict transit reuse to multihop external sources with no such link. */
+static struct bgp_origin_slot *
+bgp_origin_lookup(struct bgp_proto *peer, struct bgp_channel *channel, rte *route)
+{
+#ifndef CONFIG_BGP_OPTIMIZATIONS
+  return NULL;
+#else
+  struct proto *source = route->src->proto;
+  rta *attrs = route->attrs;
+  if (!rta_is_cached(attrs) || (attrs->uc < 2) || (source->proto_state != PS_UP) ||
+      peer->p.vrf_set || source->vrf_set || channel->cf->aigp_originate ||
+      ((channel->afi != BGP_AF_IPV4) && (channel->afi != BGP_AF_IPV6)) ||
+      attrs->hostentry || attrs->nh.labels || attrs->nh.next)
+    return NULL;
+
+  if (source->proto == &proto_bgp)
+  {
+    struct bgp_proto *from = (void *) source;
+    if (from->is_interior || from->neigh)
+      return NULL;
+  }
+  else if (attrs->source != RTS_STATIC)
+    return NULL;
+
+  if (bgp_find_attr(attrs->eattrs, BA_AIGP) || bgp_find_attr(attrs->eattrs, BA_MPLS_LABEL_STACK))
+    return NULL;
+
+  if (!channel->origins)
+    channel->origins = mb_allocz(channel->pool, BGP_ORIGIN_SLOTS * sizeof(*channel->origins));
+
+  channel->origin_lookups++;
+  struct bgp_origin_slot *slot = &channel->origins[attrs->hash_key % BGP_ORIGIN_SLOTS];
+  struct iface *link = peer->neigh ? peer->neigh->iface : NULL;
+  uint interface = link ? link->index : 0;
+  if ((slot->attrs != attrs) || (slot->source != route->src) ||
+      (slot->generation != source->last_state_change) || (slot->interface != interface))
+  {
+    bgp_forget_origin(slot);
+    slot->generation = source->last_state_change;
+    slot->interface = interface;
+  }
+  return slot;
+#endif
+}
+
+static void
+bgp_origin_bind(struct bgp_channel *channel, struct bgp_origin_slot *slot,
+                struct bgp_bucket *bucket, rte *route)
+{
+  if (bucket->origin_slot)
+    bgp_forget_origin(&channel->origins[bucket->origin_slot - 1]);
+
+  rt_lock_source(route->src);
+  slot->source = route->src;
+  slot->attrs = rta_clone(route->attrs);
+  slot->bucket = bucket;
+  bucket->origin_slot = 1 + (slot - channel->origins);
+}
+
+static inline struct bgp_bucket *
+bgp_origin_hit(struct bgp_proto *peer UNUSED, struct bgp_channel *channel, rte *route UNUSED,
+               struct bgp_origin_slot *slot)
+{
+  if (!slot || !slot->bucket || EMPTY_LIST(slot->bucket->prefixes))
+    return NULL;
+
+#ifdef DEBUGGING
+  lp_state saved;
+  lp_save(tmp_linpool, &saved);
+  ea_list *actual = bgp_update_attrs(peer, channel, route, route->attrs->eattrs, tmp_linpool);
+  ASSERT_DIE(actual && ea_same(slot->bucket->eattrs, actual));
+  lp_restore(tmp_linpool, &saved);
+#endif
+  channel->origin_hits++;
+  return slot->bucket;
+}
+
 void
 bgp_rt_notify(struct proto *P, struct channel *C, net *n, rte *new, rte *old)
 {
@@ -2300,7 +2424,11 @@ bgp_rt_notify(struct proto *P, struct channel *C, net *n, rte *new, rte *old)
     return;
   }
 
-  if (new)
+  struct bgp_origin_slot *slot = new ? bgp_origin_lookup(p, c, new) : NULL;
+  buck = bgp_origin_hit(p, c, new, slot);
+  if (buck)
+    path = new->src->global_id;
+  else if (new)
   {
     /* A single event can fan out thousands of routes to hundreds of peers.
      * Only the bucket's private copy must survive this notification. */
@@ -2314,6 +2442,8 @@ bgp_rt_notify(struct proto *P, struct channel *C, net *n, rte *new, rte *old)
 
     /* If attributes are invalid, we fail back to withdraw */
     buck = attrs ? bgp_get_bucket(c, attrs) : bgp_get_withdraw_bucket(c);
+    if (slot && attrs)
+      bgp_origin_bind(c, slot, buck, new);
     lp_restore(tmp_linpool, &saved);
     path = new->src->global_id;
   }

@@ -2747,6 +2747,7 @@ bgp_channel_shutdown(struct channel *C)
 {
   struct bgp_channel *c = (void *) C;
 
+  bgp_clear_origins(c);
   c->next_hop_addr = IPA_NONE;
   c->link_addr = IPA_NONE;
   c->packets_to_send = 0;
@@ -3307,6 +3308,7 @@ bgp_channel_reconfigure(struct channel *C, struct channel_config *CC, int *impor
       (new->aigp_originate != old->aigp_originate))
     *export_changed = 1;
 
+  bgp_clear_origins(c);
   c->cf = new;
   return 1;
 }
@@ -3725,6 +3727,10 @@ bgp_show_proto_info(struct proto *P)
 
       if (c->c.channel_state == CS_UP)
       {
+	if (c->origin_lookups)
+	  cli_msg(-1006, "    Export reuse:   %lu/%lu hits, %u bytes",
+	          c->origin_hits, c->origin_lookups, bgp_origin_bytes(c));
+
 	if (ipa_zero(c->link_addr))
 	  cli_msg(-1006, "    BGP Next hop:   %I", c->next_hop_addr);
 	else
