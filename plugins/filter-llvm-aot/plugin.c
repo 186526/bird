@@ -221,6 +221,6 @@ init(const struct bird_fc_host_api *host, const char *options)
 const struct bird_fc_plugin bird_fc_plugin_v1 = {
   BIRD_FC_ABI_VERSION, sizeof(struct bird_fc_plugin),
   BIRD_FC_CAP_AOT | BIRD_FC_CAP_BATCH_CORO | BIRD_FC_CAP_LOOPS,
-  "llvm-aot", "1.3-" LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
+  "llvm-aot", "1.4-" LLVM_VERSION_STRING "-" LLVM_DEFAULT_TARGET_TRIPLE,
   init, compile, load, free
 };

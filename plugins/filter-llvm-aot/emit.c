@@ -194,47 +194,50 @@ emit_prefetch(struct emitter *gen, LLVMValueRef fn, LLVMValueRef ctx)
 }
 
 static void
+emit_batch_loop(struct emitter *gen, LLVMValueRef fn, LLVMBasicBlockRef exit, int prefetch)
+{
+  LLVMBuilderRef builder = gen->builder;
+  LLVMBasicBlockRef entry = LLVMGetInsertBlock(builder);
+  LLVMBasicBlockRef loop = block(gen, fn, prefetch ? "prefetch" : "resume");
+  LLVMBuildBr(builder, loop);
+  LLVMPositionBuilderAtEnd(builder, loop);
+  LLVMValueRef index = LLVMBuildPhi(builder, gen->word, "lane");
+  LLVMValueRef zero = word(gen, 0);
+  LLVMAddIncoming(index, &zero, &entry, 1);
+  LLVMValueRef ref = LLVMBuildGEP2(builder, gen->ptr, LLVMGetParam(fn, 0), &index, 1, "ref");
+  LLVMValueRef ctx = LLVMBuildLoad2(builder, gen->ptr, ref, "ctx");
+  if (prefetch)
+    emit_prefetch(gen, fn, ctx);
+  else
+  {
+    LLVMValueRef input[] = { ctx, LLVMGetParam(fn, 3), LLVMGetParam(fn, 4), LLVMGetParam(fn, 6) };
+    LLVMValueRef result = LLVMBuildCall2(builder, gen->eval_type, gen->eval, input, 4, "result");
+    LLVMValueRef slot = LLVMBuildGEP2(builder, gen->word, LLVMGetParam(fn, 2), &index, 1, "out");
+    LLVMBuildStore(builder, result, slot);
+  }
+
+  LLVMValueRef next = LLVMBuildAdd(builder, index, word(gen, 1), "next");
+  LLVMAddIncoming(index, &next, &loop, 1);
+  LLVMValueRef more = LLVMBuildICmp(builder, LLVMIntULT, next, LLVMGetParam(fn, 1), "more");
+  LLVMBuildCondBr(builder, more, loop, exit);
+  LLVMPositionBuilderAtEnd(builder, exit);
+}
+
+static void
 emit_batch(struct emitter *gen)
 {
   LLVMBuilderRef builder = gen->builder;
   LLVMTypeRef args[] = { gen->ptr, gen->word, gen->ptr, gen->ptr, gen->ptr, gen->ptr, gen->ptr };
   LLVMTypeRef type = LLVMFunctionType(LLVMVoidTypeInContext(gen->context), args, 7, 0);
   LLVMValueRef fn = LLVMAddFunction(gen->module, "bird_batch_v1", type);
-  LLVMBasicBlockRef entry = block(gen, fn, "entry"), loop = block(gen, fn, "schedule");
-  LLVMBasicBlockRef prefetch = block(gen, fn, "prefetch"), run = block(gen, fn, "resume");
-  LLVMBasicBlockRef next = block(gen, fn, "next"), done = block(gen, fn, "done");
+  LLVMBasicBlockRef entry = block(gen, fn, "entry"), start = block(gen, fn, "start");
+  LLVMBasicBlockRef run = block(gen, fn, "evaluate"), done = block(gen, fn, "done");
   LLVMPositionBuilderAtEnd(builder, entry);
-  LLVMBuildBr(builder, loop);
-  LLVMPositionBuilderAtEnd(builder, loop);
-  LLVMValueRef state = LLVMBuildPhi(builder, gen->word, "state");
-  LLVMValueRef index = LLVMBuildPhi(builder, gen->word, "lane");
-  LLVMValueRef zero = word(gen, 0), one = word(gen, 1);
-  LLVMAddIncoming(state, &zero, &entry, 1);
-  LLVMAddIncoming(index, &zero, &entry, 1);
-  LLVMValueRef ref = LLVMBuildGEP2(builder, gen->ptr, LLVMGetParam(fn, 0), &index, 1, "ref");
-  LLVMValueRef ctx = LLVMBuildLoad2(builder, gen->ptr, ref, "ctx");
-  LLVMValueRef dispatch = LLVMBuildSwitch(builder, state, done, 2);
-  LLVMAddCase(dispatch, zero, prefetch);
-  LLVMAddCase(dispatch, one, run);
-  LLVMPositionBuilderAtEnd(builder, prefetch);
-  emit_prefetch(gen, fn, ctx);
-  LLVMBuildBr(builder, next);
-  LLVMPositionBuilderAtEnd(builder, run);
-  LLVMValueRef input[] = { ctx, LLVMGetParam(fn, 3), LLVMGetParam(fn, 4), LLVMGetParam(fn, 6) };
-  LLVMValueRef result = LLVMBuildCall2(builder, gen->eval_type, gen->eval, input, 4, "result");
-  LLVMValueRef slot = LLVMBuildGEP2(builder, gen->word, LLVMGetParam(fn, 2), &index, 1, "out");
-  LLVMBuildStore(builder, result, slot);
-  LLVMBuildBr(builder, next);
-  LLVMPositionBuilderAtEnd(builder, next);
-  LLVMValueRef pos = LLVMBuildAdd(builder, index, one, "pos");
-  LLVMValueRef wrap = LLVMBuildICmp(builder, LLVMIntEQ, pos, LLVMGetParam(fn, 1), "wrap");
-  LLVMValueRef lane = LLVMBuildSelect(builder, wrap, zero, pos, "lane.next");
-  LLVMValueRef phase = LLVMBuildSelect(builder, wrap, one, state, "state.next");
-  LLVMAddIncoming(state, &phase, &next, 1);
-  LLVMAddIncoming(index, &lane, &next, 1);
-  LLVMValueRef last = LLVMBuildICmp(builder, LLVMIntEQ, state, one, "evaluated");
-  LLVMBuildCondBr(builder, LLVMBuildAnd(builder, wrap, last, "finished"), done, loop);
-  LLVMPositionBuilderAtEnd(builder, done);
+  LLVMValueRef empty = LLVMBuildICmp(builder, LLVMIntEQ, LLVMGetParam(fn, 1), word(gen, 0), "empty");
+  LLVMBuildCondBr(builder, empty, done, start);
+  LLVMPositionBuilderAtEnd(builder, start);
+  emit_batch_loop(gen, fn, run, 1);
+  emit_batch_loop(gen, fn, done, 0);
   LLVMBuildRetVoid(builder);
 }
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify compiled attribute probes on scalar and batched route queries."""
 import argparse
+import ctypes
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -100,6 +101,41 @@ def exercise(build, tmp, plugin, mode):
         stop(proc)
 
 
+def batch_boundaries(build, tmp):
+    config = tmp / "bird.conf"
+    config.write_text("""router id 192.0.2.1;
+        filter compiler "llvm-aot"; filter compiler mode sync;
+        protocol device {}
+        filter constant_verdict { accept; }
+    """)
+    cache = tmp / "cache"
+    proc, command = start(build, tmp, cache, config)
+    try:
+        wait_ready(proc, tmp / "ctl")
+        state = command("show memory")
+        check("loaded 1," in state, state)
+        artifact, = cache.glob("*.so")
+        library = ctypes.CDLL(str(artifact))
+        pointer = ctypes.c_void_p
+        word = ctypes.c_uint32
+        scalar = library.bird_eval_v1
+        scalar.argtypes = [pointer] * 4
+        scalar.restype = word
+        verdict = scalar(None, None, None, None)
+        batch = library.bird_batch_v1
+        batch.argtypes = [pointer, word] + [pointer] * 5
+        batch.restype = None
+        # A constant verdict never calls the host or dereferences a context.
+        batch(None, 0, None, None, None, None, None)
+        contexts = (pointer * 16)()
+        for count in (1, 16, 7, 1):
+            output = (word * 17)(*([0xffffffff] * 17))
+            batch(contexts, count, output, None, None, None, None)
+            check(list(output) == [verdict] * count + [0xffffffff] * (17-count), list(output))
+    finally:
+        stop(proc)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--build", type=Path, default=Path.cwd())
@@ -109,6 +145,8 @@ def main():
         with TemporaryDirectory() as tmp:
             results.append(exercise(args.build.resolve(), Path(tmp), plugin, mode))
     check(results[0] == results[1] == results[2], results)
+    with TemporaryDirectory(dir=Path.cwd()) as tmp:
+        batch_boundaries(args.build.resolve(), Path(tmp))
 
 
 if __name__ == "__main__":

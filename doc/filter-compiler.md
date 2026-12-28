@@ -97,7 +97,8 @@ comparison, source locations and interpreter execution.
 Batch evaluation receives opaque context pointers in route order, an
 element count of at most 16 and an output array. Return the number of
 completed leading entries and leave remaining contexts untouched. The
-LLVM backend issues prefetches across lanes before evaluating the group.
+LLVM backend generates a prefetch loop followed by an evaluation loop in
+route order. Empty batches return without accessing the context array.
 BIRD uses batches on eligible BGP updates, BGP import and export reloads
 and route queries. Only independent filters with complete verdicts are
 eligible. Damping, route limits and multiple import paths restrict reload
