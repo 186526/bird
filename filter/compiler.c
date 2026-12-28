@@ -64,8 +64,14 @@ fc_register(struct config *cfg, struct filter *f)
 uint32_t
 fc_fallback(struct f_eval_ctx *ctx, uint32_t pc)
 {
-  if (!ctx->state || pc != ctx->program->resume_pc)
-    return F_ERROR;
+  if (!ctx->state) return F_ERROR;
+  if (pc != ctx->program->resume_pc)
+  {
+    const struct f_opt_ir *ir = &ctx->program->ir;
+    uint pos = 0;
+    while (pos < ir->count && (ir->code[pos].op != FC_STEP || ir->code[pos].imm != pc)) pos++;
+    if (pos == ir->count) return F_ERROR;
+  }
   ctx->program->owner->fallbacks++;
   return fc_resume(ctx->state, ctx->program->root, pc);
 }

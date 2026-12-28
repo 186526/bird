@@ -616,20 +616,33 @@ verdict(const struct f_line *line)
 /* Each accepted guard has either two terminating paths or one empty
  * fallthrough path. Only the latter is a legal interpreter checkpoint. */
 static int
-lower_guard(struct builder *builder, const struct f_line_item *item)
+lower_guard(struct builder *builder, const struct f_line_item *item, struct fc_program *program)
 {
   if (!branch(builder) || builder->count + 2 > BIRD_FC_SLOTS) return 0;
   uint yes = F_ACCEPT, no = F_REJECT;
+  struct bird_fc_insn taken;
   if (item->fi_code == FI_CONDITION)
   {
     const struct f_line *otherwise = item->i_FI_CONDITION.fl3;
     yes = verdict(item->i_FI_CONDITION.fl2);
     no = verdict(otherwise);
-    if (!yes || (!no && otherwise && otherwise->len)) return 0;
+    if (!no && otherwise && otherwise->len) return 0;
+    if (!yes)
+    {
+      /* Replay only the current pure predicate when its taken arm must log.
+       * Earlier committed edits belong to the caller and must not repeat. */
+      const struct f_line *body = item->i_FI_CONDITION.fl2;
+      if (!body || body->len < 3 || body->items[body->len-2].fi_code != FI_FLUSH ||
+          body->items[body->len-1].fi_code != FI_DIE || builder->edit_count != program->edit_count)
+        return 0;
+      taken = (struct bird_fc_insn) { .op = FC_STEP, .imm = program->resume_pc };
+      program->pure = 0;
+    }
   }
 
   resolve(builder, builder->pending.yes);
-  builder->code[builder->count++] = (struct bird_fc_insn) { .op = FC_RETURN, .imm = yes };
+  builder->code[builder->count++] = yes ?
+    (struct bird_fc_insn) { .op = FC_RETURN, .imm = yes } : taken;
   resolve(builder, builder->pending.no);
   builder->pending = (struct predicate) {};
   if (!no) return 1;
@@ -654,7 +667,7 @@ lower(struct builder *builder, struct fc_program *program)
     }
     if (item->fi_code == FI_CONDITION || item->fi_code == FI_RETURN)
     {
-      int paths = lower_guard(builder, item);
+      int paths = lower_guard(builder, item, program);
       if (!paths) break;
       if (paths == 2) return 1;
     }

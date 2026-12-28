@@ -87,7 +87,8 @@ The current lowering handles scalar arithmetic and comparisons, selected
 route fields, prefix sets, AS path length and endpoints. Small calls with
 integer or boolean arguments and locals can be expanded up to eight levels
 deep within the slot budget. Recursion and unsupported expressions retain
-the interpreter path. Integer guards share a result slot.
+the interpreter path. Integer guards share a result slot. A logging guard
+can resume at the last empty-stack checkpoint on the taken path.
 
 Top-level BGP path, community and integer edits use ordered
 host calls. The host accepts
@@ -154,6 +155,7 @@ Linux user and network namespaces.
 ```sh
 python3 -B test/compiler.py --reloads 100
 python3 -B test/inline_args.py
+python3 -B test/log_guard.py
 python3 -B test/constant_reload.py --rounds 100
 python3 -B test/probes.py
 python3 -B test/match_slots.py
