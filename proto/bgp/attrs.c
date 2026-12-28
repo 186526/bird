@@ -2302,6 +2302,10 @@ bgp_rt_notify(struct proto *P, struct channel *C, net *n, rte *new, rte *old)
 
   if (new)
   {
+    /* A single event can fan out thousands of routes to hundreds of peers.
+     * Only the bucket's private copy must survive this notification. */
+    lp_state saved;
+    lp_save(tmp_linpool, &saved);
     struct ea_list *attrs = bgp_update_attrs(p, c, new, new->attrs->eattrs, tmp_linpool);
 
     /* Error during attribute processing */
@@ -2310,6 +2314,7 @@ bgp_rt_notify(struct proto *P, struct channel *C, net *n, rte *new, rte *old)
 
     /* If attributes are invalid, we fail back to withdraw */
     buck = attrs ? bgp_get_bucket(c, attrs) : bgp_get_withdraw_bucket(c);
+    lp_restore(tmp_linpool, &saved);
     path = new->src->global_id;
   }
   else
