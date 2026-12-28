@@ -4,6 +4,7 @@
  * Can be freely distributed and used under the terms of the GNU GPL.
  */
 
+#include <stdlib.h>
 #include "nest/bird.h"
 #include "nest/iface.h"
 #include "nest/protocol.h"
@@ -28,6 +29,7 @@ struct tx_item {
 _Static_assert(sizeof(struct tx_item) + sizeof(net_addr_ip4) == 16, "IPv4 queue item layout");
 
 struct bgp_txq {
+  resource resource;
   byte **chunks;
   u32 *heads;
   uint allocated, used, stride, mask, free, high, live, garbage;
@@ -59,30 +61,65 @@ tx_recycle(struct bgp_txq *queue, uint index)
   queue->garbage--;
 }
 
+static void
+tx_drop_chunk(struct bgp_txq *queue)
+{
+  byte *chunk = queue->chunks[--queue->used];
+  if (TX_CHUNK * queue->stride == page_size)
+    free_page(chunk);
+  else
+    xfree(chunk);
+}
+
+static void
+tx_destroy(resource *resource)
+{
+  struct bgp_txq *queue = (void *) resource;
+  while (queue->used)
+    tx_drop_chunk(queue);
+  xfree(queue->chunks);
+}
+
+static struct resmem
+tx_memsize(resource *res)
+{
+  struct bgp_txq *queue = (void *) res;
+  return (struct resmem) {
+    .effective = sizeof(*queue) + queue->used * TX_CHUNK * queue->stride +
+                 queue->allocated * sizeof(byte *),
+    .overhead = 2 * ALLOC_OVERHEAD,
+  };
+}
+
+static void
+tx_dump(struct dump_request *dreq, resource *res)
+{
+  struct bgp_txq *queue = (void *) res;
+  RDUMP("(%u pending, %u blocks)\n", queue->live, queue->used);
+}
+
+static const struct resclass tx_class = {
+  .name = "BGP TX", .size = sizeof(struct bgp_txq),
+  .free = tx_destroy, .dump = tx_dump, .memsize = tx_memsize,
+};
+
 void
 bgp_tx_init(struct bgp_channel *channel)
 {
-  struct bgp_txq *queue = mb_allocz(channel->pool, sizeof(*queue));
+  struct bgp_txq *queue = ralloc(channel->pool, &tx_class);
   queue->stride = 8 + net_addr_length[channel->c.net_type];
   queue->mask = TX_CHUNK - 1;
   queue->heads = mb_allocz(channel->pool, TX_CHUNK * sizeof(u32));
   queue->allocated = 4;
-  queue->chunks = mb_alloc(channel->pool, queue->allocated * sizeof(byte *));
+  queue->chunks = xmalloc(queue->allocated * sizeof(byte *));
   channel->txq = queue;
 }
 
 void
 bgp_tx_free(struct bgp_channel *channel)
 {
-  struct bgp_txq *queue = channel->txq;
-  if (!queue)
-    return;
-
-  while (queue->used)
-    mb_free(queue->chunks[--queue->used]);
-  mb_free(queue->heads);
-  mb_free(queue->chunks);
-  mb_free(queue);
+  mb_free(channel->txq->heads);
+  rfree(channel->txq);
   channel->txq = NULL;
 }
 
@@ -107,7 +144,7 @@ bgp_tx_reset(struct bgp_channel *channel)
 
   ASSERT_DIE(!queue->live);
   while (queue->used > 1)
-    mb_free(queue->chunks[--queue->used]);
+    tx_drop_chunk(queue);
   if (queue->mask >= 2 * TX_CHUNK)
   {
     mb_free(queue->heads);
@@ -128,9 +165,10 @@ tx_grow(struct bgp_channel *channel)
   if (queue->used == queue->allocated)
   {
     queue->allocated *= 2;
-    queue->chunks = mb_realloc(queue->chunks, queue->allocated * sizeof(byte *));
+    queue->chunks = xrealloc(queue->chunks, queue->allocated * sizeof(byte *));
   }
-  queue->chunks[queue->used++] = mb_alloc(channel->pool, TX_CHUNK * queue->stride);
+  uint bytes = TX_CHUNK * queue->stride;
+  queue->chunks[queue->used++] = (bytes == page_size) ? alloc_page() : xmalloc(bytes);
 }
 
 static void
