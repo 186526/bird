@@ -156,9 +156,13 @@ filter no_record { if roa_check(r4, net, 43) = ROA_UNKNOWN then accept; reject; 
         check("2 of 3 routes" in command("show route count filter invalid_origin"), "stale ROA result")
         config.write_text(code.replace("43) = ROA_VALID", "42) = ROA_VALID"))
         check("Reconfigur" in command("configure"), "ROA reload failed")
+        reply = command("show route count filter authorized")
+        check("2 of 3 routes" in reply, reply)
         if backend == "llvm-aot":
             state = command("show memory")
-            check("hits 2, misses 1" in state, state)
+            check("hits 3, misses 0, failed 0" in state, state)
+        check("Reconfigur" in command("configure undo"), "ROA undo failed")
+        check("10.1.2.128/25" not in command("show route filter authorized"), "stale origin")
     finally:
         stop(proc)
 

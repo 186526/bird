@@ -76,7 +76,9 @@ def run(build, tmp, plugin, mode):
         lengths(command, "outside", [8, 26])
         if plugin == "llvm-aot":
             memory = command("show memory")
-            check("hits 1," in memory and "misses 2," in memory, memory)
+            check(f"hits {compiled}, misses 0, failed 0" in memory, memory)
+        check("Reconfigured" in command("configure undo"), "undo failed")
+        lengths(command, "picked", [23, 24])
     finally:
         stop(proc)
     print(f"{plugin} {mode} integer case passed")
