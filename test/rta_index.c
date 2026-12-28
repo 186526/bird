@@ -29,10 +29,16 @@ check_collisions(void)
   }
 
   rta_free(entries[0]);
+#ifdef RTA_INDEX_SWISS
+  assert(rta_deleted == 1);
+#endif
   rta *last = get_attribute(0, 23);
   assert(last == entries[23] && last->uc == 2);
   rta_free(last);
   entries[0] = get_attribute(0, 24);
+#ifdef RTA_INDEX_SWISS
+  assert(!rta_deleted);
+#endif
   for (uint pos = 0; pos < ARRAY_SIZE(entries); pos++)
     rta_free(entries[pos]);
   assert(!rta_cache_count);
@@ -47,6 +53,8 @@ check_resize(void)
 
 #if defined(RTA_INDEX_DYNAMIC)
   assert(rta_cache_size > 32768);
+#elif defined(RTA_INDEX_SWISS)
+  assert((rta_control != NULL) == RTA_CAN_SIZE(131072));
 #else
   assert(rta_cache_size == 32768);
 #endif
@@ -59,8 +67,11 @@ check_resize(void)
     rta_free(entries[pos]);
   }
   assert(!rta_cache_count);
-#if defined(CONFIG_MEMORY_OPTIMIZATIONS) || defined(RTA_INDEX_DYNAMIC)
+#if defined(CONFIG_MEMORY_OPTIMIZATIONS) || defined(RTA_INDEX_DYNAMIC) || defined(RTA_INDEX_SWISS)
   assert(rta_cache_size == RTA_MIN_SIZE);
+#endif
+#ifdef RTA_INDEX_SWISS
+  assert(rta_control);
 #endif
 }
 
@@ -101,7 +112,7 @@ main(void)
   check_churn();
 #ifdef RTA_INDEX_STATS
   assert(rta_stats.peak_count == 80000);
-#if defined(RTA_INDEX_DYNAMIC)
+#if defined(RTA_INDEX_DYNAMIC) || defined(RTA_INDEX_SWISS)
   assert(rta_stats.peak_bytes <= RTA_INDEX_BUDGET);
 #endif
   printf("PASS collisions, resize, churn, peak %u entries, %u rebuilds\n",

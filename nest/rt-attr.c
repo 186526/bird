@@ -1423,6 +1423,21 @@ rta_alloc_hash(void)
 {
   uint bytes = sizeof(rta *) * rta_cache_size;
   rta_cache_mask = rta_cache_size - 1;
+#ifdef RTA_INDEX_SWISS
+  /* Beyond the budget, chains can still store new entries without growing
+   * the slot array. Re-enable controls after a shrink. */
+  rta_deleted = 0;
+  rta_control = NULL;
+  if (rta_cache_count < rta_cache_size * 3 / 4)
+  {
+    rta_cache_limit = rta_cache_size - rta_cache_size / 8;
+    rta_hash_table = mb_allocz(rta_pool, bytes + rta_cache_size);
+    rta_control = (byte *) (rta_hash_table + rta_cache_size);
+    memset(rta_control, RTA_EMPTY, rta_cache_size);
+    RTA_COUNT(rta_record_size(bytes + rta_cache_size));
+    return;
+  }
+#endif
   rta_cache_limit = RTA_CAN_SIZE(2 * rta_cache_size) ? 2 * rta_cache_size : ~0u;
   rta_hash_table = mb_allocz(rta_pool, bytes);
   RTA_COUNT(rta_record_size(bytes));
@@ -1455,7 +1470,12 @@ rta_rehash(uint size)
     for(r=oht[h]; r; r=n)
       {
 	n = r->next;
-	rta_insert(r);
+#ifdef RTA_INDEX_SWISS
+	if (rta_control)
+	  rta_insert_fresh(r);
+	else
+#endif
+	  rta_insert(r);
       }
   mb_free(oht);
 #if defined(CONFIG_MEMORY_OPTIMIZATIONS) && defined(__GLIBC__)
@@ -1491,6 +1511,19 @@ rta_find_chain(rta *key, uint hash)
   return NULL;
 }
 
+#ifdef RTA_INDEX_SWISS
+static void
+rta_rebuild_index(void)
+{
+  /* Tombstones alone can exhaust the 7/8 load limit. Compact in place
+   * below 3/4 live; otherwise grow or switch to chains at the budget. */
+  if ((rta_cache_count >= rta_cache_size * 3 / 4) && RTA_CAN_SIZE(rta_cache_size * 2))
+    rta_rehash(rta_cache_size * 2);
+  else
+    rta_rehash(rta_cache_size);
+}
+#endif
+
 /**
  * rta_lookup - look up a &rta in attribute cache
  * @o: a un-cached &rta
@@ -1515,7 +1548,12 @@ rta_lookup(rta *o)
     ea_normalize(o->eattrs);
 
   h = rta_hash(o);
+#ifdef RTA_INDEX_SWISS
+  uint slot = 0;
+  r = rta_control ? rta_probe(o, h, &slot) : rta_find_chain(o, h);
+#else
   r = rta_find_chain(o, h);
+#endif
   if (r)
     return rta_clone(r);
 
@@ -1525,6 +1563,15 @@ rta_lookup(rta *o)
   rt_lock_hostentry(r->hostentry);
   rta_cache_count++;
   RTA_COUNT(rta_stats.peak_count = MAX(rta_stats.peak_count, rta_cache_count));
+#ifdef RTA_INDEX_SWISS
+  if (rta_control)
+  {
+    rta_place(r, slot);
+    if (rta_cache_count + rta_deleted > rta_cache_limit)
+      rta_rebuild_index();
+    return r;
+  }
+#endif
   rta_insert(r);
   if (rta_cache_count > rta_cache_limit)
     rta_rehash(rta_cache_size * 2);
@@ -1537,16 +1584,23 @@ rta__free(rta *a)
 {
   ASSERT(rta_cache_count && a->cached);
   rta_cache_count--;
-  *a->pprev = a->next;
-  if (a->next)
-    a->next->pprev = a->pprev;
+#ifdef RTA_INDEX_SWISS
+  if (rta_control)
+    rta_remove_slot(a);
+  else
+#endif
+  {
+    *a->pprev = a->next;
+    if (a->next)
+      a->next->pprev = a->pprev;
+  }
   rt_unlock_hostentry(a->hostentry);
   if (a->nh.next)
     nexthop_free(a->nh.next);
   ea_free(a->eattrs);
   a->cached = 0;
   sl_free(a);
-#if defined(CONFIG_MEMORY_OPTIMIZATIONS) || defined(RTA_INDEX_DYNAMIC)
+#if defined(CONFIG_MEMORY_OPTIMIZATIONS) || defined(RTA_INDEX_DYNAMIC) || defined(RTA_INDEX_SWISS)
   if (rta_cache_size > RTA_MIN_SIZE && rta_cache_count < rta_cache_size / 4)
     rta_rehash(rta_cache_size / 2);
 #endif

@@ -26,3 +26,6 @@ run_index() {
 }
 run_index
 run_index -DRTA_INDEX_DYNAMIC
+run_index -DRTA_INDEX_SWISS
+run_index -DRTA_INDEX_SWISS -DRTA_INDEX_SCALAR
+run_index -DRTA_INDEX_SWISS -DRTA_INDEX_BUDGET=65536
