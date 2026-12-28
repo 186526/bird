@@ -1893,7 +1893,7 @@ bgp_get_bucket(struct bgp_channel *c, ea_list *new)
     return b;
 
   uint ea_size = sizeof(ea_list) + new->count * sizeof(eattr);
-  uint ea_size_aligned = BIRD_ALIGN(ea_size, CPU_STRUCT_ALIGN);
+  uint ea_size_aligned = BIRD_ALIGN(ea_size, EA_DATA_ALIGN);
   uint size = sizeof(struct bgp_bucket) + ea_size_aligned;
   uint i;
   byte *dest;
@@ -1904,7 +1904,7 @@ bgp_get_bucket(struct bgp_channel *c, ea_list *new)
     eattr *a = &new->attrs[i];
 
     if (!(a->type & EAF_EMBEDDED))
-      size += BIRD_ALIGN(sizeof(struct adata) + a->u.ptr->length, CPU_STRUCT_ALIGN);
+      size += BIRD_ALIGN(sizeof(struct adata) + a->u.ptr->length, EA_DATA_ALIGN);
   }
 
   /* Create the bucket */
@@ -1929,7 +1929,7 @@ bgp_get_bucket(struct bgp_channel *c, ea_list *new)
       struct adata *na = (struct adata *) dest;
       memcpy(na, oa, sizeof(struct adata) + oa->length);
       a->u.ptr = na;
-      dest += BIRD_ALIGN(sizeof(struct adata) + na->length, CPU_STRUCT_ALIGN);
+      dest += BIRD_ALIGN(sizeof(struct adata) + na->length, EA_DATA_ALIGN);
     }
   }
 
