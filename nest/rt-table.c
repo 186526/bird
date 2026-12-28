@@ -130,6 +130,7 @@ static void rt_notify_hostcache(rtable *tab, net *net);
 static void rt_update_hostcache(rtable *tab);
 static void rt_next_hop_update(rtable *tab);
 static inline void rt_prune_table(rtable *tab);
+static uint rt_feed_prefetch(struct fib *fib, net *first, uint start);
 static inline void rt_schedule_notify(rtable *tab);
 static void rt_flowspec_notify(rtable *tab, net *net);
 static void rt_kick_prune_timer(rtable *tab);
@@ -2424,6 +2425,7 @@ rt_prune_table(rtable *tab)
 {
   struct fib_iterator *fit = &tab->prune_fit;
   int limit = 2000;
+  uint warm = 0;
 
   struct channel *c;
   node *n, *x;
@@ -2461,6 +2463,11 @@ again:
   FIB_ITERATE_START(&tab->fib, fit, net, n)
     {
       rte *e;
+
+      if (!warm && (tab->fib.entries >= 4096))
+        warm = rt_feed_prefetch(&tab->fib, n, hpos_);
+      if (warm)
+        warm--;
 
     rescan:
       if (limit <= 0)
