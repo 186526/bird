@@ -2017,14 +2017,57 @@ add_cand(struct ospf_area *oa, struct top_hash_entry *en, struct top_hash_entry 
 }
 
 static inline int
-ort_changed(ort *nf, rta *nr)
+ort_changed(ort *nf)
 {
   rta *or = nf->old_rta;
   return !or ||
     (nf->n.metric1 != nf->old_metric1) || (nf->n.metric2 != nf->old_metric2) ||
     (nf->n.tag != nf->old_tag) || (nf->n.rid != nf->old_rid) ||
-    (nr->source != or->source) || (nr->dest != or->dest) ||
-    !nexthop_same(&(nr->nh), &(or->nh));
+    (nf->n.type != or->source) || (RTD_UNICAST != or->dest) ||
+    !nexthop_same(nf->n.nhs, &or->nh);
+}
+
+static rta *
+ospf_sync_attrs(struct ospf_proto *proto, const orta *route)
+{
+  ea_list *attrs = alloca(sizeof(ea_list) + 4 * sizeof(eattr));
+  *attrs = (ea_list) { .flags = EALF_SORTED };
+
+  attrs->attrs[attrs->count++] = (eattr) {
+    .id = EA_OSPF_METRIC1,
+    .type = EAF_TYPE_INT,
+    .u.data = route->metric1,
+  };
+
+  if (route->type == RTS_OSPF_EXT2)
+    attrs->attrs[attrs->count++] = (eattr) {
+      .id = EA_OSPF_METRIC2,
+      .type = EAF_TYPE_INT,
+      .u.data = route->metric2,
+    };
+
+  if ((route->type == RTS_OSPF_EXT1) || (route->type == RTS_OSPF_EXT2))
+    attrs->attrs[attrs->count++] = (eattr) {
+      .id = EA_OSPF_TAG,
+      .type = EAF_TYPE_INT,
+      .u.data = route->tag,
+    };
+
+  attrs->attrs[attrs->count++] = (eattr) {
+    .id = EA_OSPF_ROUTER_ID,
+    .type = EAF_TYPE_ROUTER_ID,
+    .u.data = route->rid,
+  };
+
+  rta candidate = {
+    .source = route->type,
+    .scope = SCOPE_UNIVERSE,
+    .dest = RTD_UNICAST,
+    .nh = *route->nhs,
+    .pref = proto->p.main_channel->preference,
+    .eattrs = attrs,
+  };
+  return rta_lookup(&candidate);
 }
 
 static void
@@ -2078,58 +2121,21 @@ again1:
 
     if (nf->n.type) /* Add the route */
     {
-      rta a0 = {
-	.source = nf->n.type,
-	.scope = SCOPE_UNIVERSE,
-	.dest = RTD_UNICAST,
-	.nh = *(nf->n.nhs),
-	.pref = p->p.main_channel->preference,
-      };
-
-      if (reload || ort_changed(nf, &a0))
+      if (reload || ort_changed(nf))
       {
-	a0.eattrs = alloca(sizeof(ea_list) + 4 * sizeof(eattr));
-	memset(a0.eattrs, 0, sizeof(ea_list));
-
 	nf->old_metric1 = nf->n.metric1;
 	nf->old_metric2 = nf->n.metric2;
 	nf->old_tag = nf->n.tag;
 	nf->old_rid = nf->n.rid;
 
-	a0.eattrs->attrs[a0.eattrs->count++] = (eattr) {
-	  .id = EA_OSPF_METRIC1,
-	  .type = EAF_TYPE_INT,
-	  .u.data = nf->n.metric1,
-	};
-
-	if (nf->n.type == RTS_OSPF_EXT2)
-	  a0.eattrs->attrs[a0.eattrs->count++] = (eattr) {
-	    .id = EA_OSPF_METRIC2,
-	    .type = EAF_TYPE_INT,
-	    .u.data = nf->n.metric2,
-	  };
-
-	if ((nf->n.type == RTS_OSPF_EXT1) || (nf->n.type == RTS_OSPF_EXT2))
-	  a0.eattrs->attrs[a0.eattrs->count++] = (eattr) {
-	    .id = EA_OSPF_TAG,
-	    .type = EAF_TYPE_INT,
-	    .u.data = nf->n.tag,
-	  };
-
-	a0.eattrs->attrs[a0.eattrs->count++] = (eattr) {
-	  .id = EA_OSPF_ROUTER_ID,
-	  .type = EAF_TYPE_ROUTER_ID,
-	  .u.data = nf->n.rid,
-	};
-
-	rta *a = rta_lookup(&a0);
+	rta *a = ospf_sync_attrs(p, &nf->n);
 	rte *e = rte_get_temp(a, p->p.main_source);
 
 	rta_free(nf->old_rta);
 	nf->old_rta = rta_clone(a);
 
 	DBG("Mod rte type %d - %N via %I on iface %s, met %d\n",
-	    a0.source, nf->fn.addr, a0.gw, a0.iface ? a0.iface->name : "(none)", nf->n.metric1);
+	    a->source, nf->fn.addr, a->nh.gw, a->nh.iface ? a->nh.iface->name : "(none)", nf->n.metric1);
 	rte_update(&p->p, nf->fn.addr, e);
       }
     }
