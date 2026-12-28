@@ -313,6 +313,32 @@ fib_insert(struct fib *f, const net_addr *a, struct fib_node *e)
 }
 
 
+/* A miss in a sorted unicast chain also gives the insertion point.
+ * Equal hashes are inserted before the whole run, as in FIB_INSERT. */
+static inline u32
+fib_unicast_hash(const net_addr *addr)
+{
+  return (addr->type == NET_IP4) ? net_hash_ip4(CAST(ip4) addr) : net_hash_ip6(CAST(ip6) addr);
+}
+
+static inline void *
+fib_unicast_slot(struct fib *fib, const net_addr *addr, struct fib_node ***slot)
+{
+  u32 hash = fib_unicast_hash(addr);
+  struct fib_node **link = fib->hash_table + (hash >> fib->hash_shift);
+  for (struct fib_node *node = *link; node; node = node->next)
+  {
+    if (addr->type == NET_IP4 ? net_equal_ip4(CAST(ip4) node->addr, CAST(ip4) addr) :
+                                net_equal_ip6(CAST(ip6) node->addr, CAST(ip6) addr))
+      return fib_node_to_user(fib, node);
+    u32 current = fib_unicast_hash(node->addr);
+    if (current > hash) break;
+    if (current < hash) link = &node->next;
+  }
+  *slot = link;
+  return NULL;
+}
+
 /**
  * fib_get - find or create a FIB node
  * @f: FIB to work with
@@ -324,7 +350,10 @@ fib_insert(struct fib *f, const net_addr *a, struct fib_node *e)
 void *
 fib_get(struct fib *f, const net_addr *a)
 {
-  void *b = fib_find(f, a);
+  ASSERT(f->addr_type == a->type);
+  struct fib_node **slot = NULL;
+  void *b = ((f->addr_type == NET_IP4) || (f->addr_type == NET_IP6)) ?
+    fib_unicast_slot(f, a, &slot) : fib_find(f, a);
   if (b)
     return b;
 
@@ -335,7 +364,14 @@ fib_get(struct fib *f, const net_addr *a)
 
   struct fib_node *e = fib_user_to_node(f, b);
   e->readers = NULL;
-  fib_insert(f, a, e);
+  if (slot)
+  {
+    net_copy(e->addr, a);
+    e->next = *slot;
+    *slot = e;
+  }
+  else
+    fib_insert(f, a, e);
 
   memset(b, 0, f->node_offset);
   if (f->init)
