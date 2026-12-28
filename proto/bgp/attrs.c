@@ -1770,6 +1770,32 @@ bgp_preencode(struct bgp_channel *channel, struct bgp_bucket *bucket, uint size)
 }
 #endif
 
+/* Slabs are lazy, channel-owned and only used for the common small case.
+ * Oversized attributes and the first few buckets use the normal allocator. */
+static inline struct bgp_bucket *
+bgp_alloc_bucket(struct bgp_channel *channel, uint size)
+{
+  const uint capacity = sizeof(struct bgp_bucket) + 152;
+  if ((size > capacity) || (channel->bucket_hash.count < 8))
+    return mb_allocz(channel->pool, size);
+
+  if (!channel->bucket_slab)
+    channel->bucket_slab = sl_new(channel->pool, capacity);
+
+  struct bgp_bucket *bucket = sl_alloc(channel->bucket_slab);
+  *bucket = (struct bgp_bucket) { .pooled = 1 };
+  return bucket;
+}
+
+static inline void
+bgp_release_bucket(struct bgp_bucket *bucket)
+{
+  if (bucket->pooled)
+    sl_free(bucket);
+  else
+    mb_free(bucket);
+}
+
 static void
 bgp_dispose_bucket(struct bgp_bucket *bucket)
 {
@@ -1780,7 +1806,7 @@ bgp_dispose_bucket(struct bgp_bucket *bucket)
 #endif
   mb_free(bucket->encoded);
 #endif
-  mb_free(bucket);
+  bgp_release_bucket(bucket);
 }
 
 int
@@ -1878,6 +1904,12 @@ bgp_free_bucket_table(struct bgp_channel *c)
     bgp_dispose_bucket(b);
   }
 
+  if (c->bucket_slab)
+  {
+    rfree(c->bucket_slab);
+    c->bucket_slab = NULL;
+  }
+
   mb_free(c->withdraw_bucket);
   c->withdraw_bucket = NULL;
 }
@@ -1908,8 +1940,7 @@ bgp_get_bucket(struct bgp_channel *c, ea_list *new)
   }
 
   /* Create the bucket */
-  b = mb_alloc(c->pool, size);
-  *b = (struct bgp_bucket) { };
+  b = bgp_alloc_bucket(c, size);
   init_list(&b->prefixes);
   b->hash = hash;
 

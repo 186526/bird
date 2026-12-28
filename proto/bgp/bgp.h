@@ -454,6 +454,7 @@ struct bgp_channel {
   list bucket_queue;			/* Queue of buckets to send (struct bgp_bucket) */
 
   HASH(struct bgp_prefix) prefix_hash;	/* Prefixes to be sent */
+  slab *bucket_slab;                  /* Small queued announcements */
   slab *prefix_slab;			/* Slab holding prefix nodes */
 
   ip_addr next_hop_addr;		/* Local address for NEXT_HOP attribute */
@@ -489,6 +490,7 @@ struct bgp_bucket {
   struct bgp_bucket *next;		/* Node in bucket hash table */
   list prefixes;			/* Prefixes in this bucket (struct bgp_prefix) */
   u32 hash;				/* Hash over extended attributes */
+  byte pooled;
   u16 origin_slot;                     /* One-based reverse index, zero if unbound */
 #ifdef CONFIG_BGP_OPTIMIZATIONS
   struct bgp_encode_job *encode_job;
