@@ -1897,17 +1897,7 @@ bgp_encode_bucket(struct bgp_write_state *s, struct bgp_bucket *bucket, byte *bu
     }
   }
 #endif
-  int len = bgp_encode_attrs(s, bucket->eattrs, buf, end);
-#ifdef CONFIG_BGP_OPTIMIZATIONS
-  if (!s->sham && !s->mpls && len > 0 &&
-      (bucket->compact ? bucket->first != bucket->last : HEAD(bucket->prefixes) != TAIL(bucket->prefixes)))
-  {
-    bucket->encoded_len = len;
-    bucket->encoded = mb_alloc(s->channel->pool, len);
-    memcpy(bucket->encoded, buf, len);
-  }
-#endif
-  return len;
+  return bgp_encode_attrs(s, bucket->eattrs, buf, end);
 }
 
 /* Pinned identities are valid only while their bucket is queued. A collision

@@ -65,12 +65,16 @@ to skip negative lookups. A possible match still requires comparing the
 entire prefix. ADD-PATH continues to use the original queue.
 
 Each channel can reuse exported attributes while the matching bucket
-remains queued. The 256-entry index releases its route references when
+remains queued. A synchronously encoded attribute block is saved only
+when more prefixes remain after writing the UPDATE. Large attribute blocks
+are still eligible for asynchronous encoding. The 256-entry index releases its route references when
 buckets drain. The encoder reads the queued attributes for each UPDATE.
 
 After building the daemon with GCC, run `bash test/txqueue_collision.sh'
 to check IPv4 and IPv6 replacements, resizing and reference release with ASan
-and UBSan. The test links against the configured daemon objects.
+and UBSan. The test links against the configured daemon objects. Run
+`python3 -B test/bgp_preencode.py --suite /path/to/BIRD2-Rust/tests/interop'
+for dual-stack checks of the inline and worker encoders.
 
 Documentation
 =============

@@ -13,11 +13,11 @@ def prefixes(family):
     return {str(IPv6Network(f"2001:db8:1:{index:x}::/64")) for index in range(1024)}
 
 
-def config(peer, family):
+def config(peer, family, count):
     other = 3 - peer
     addr = "192.0.2." if family == 4 else "2001:db8::"
     routes = "\n".join(f"route {prefix} blackhole;" for prefix in sorted(prefixes(family)))
-    communities = "\n".join(f"bgp_community.add((64512, {value}));" for value in range(80))
+    communities = "\n".join(f"bgp_community.add((64512, {value}));" for value in range(count))
     return f"""
 router id 192.0.2.{peer};
 filter compiler mode off;
@@ -32,8 +32,8 @@ protocol bgp session1 {{
   ipv{family} {{
     import filter {{
       if bgp_path.first != 65001 then reject;
-      if bgp_community.len != 80 then reject;
-      if (64512, 79) !~ bgp_community then reject;
+      if bgp_community.len != {count} then reject;
+      if (64512, {count - 1}) !~ bgp_community then reject;
       accept;
     }};
     export filter {{
@@ -46,13 +46,13 @@ protocol bgp session1 {{
 """
 
 
-def exercise(lab, family, expect_worker):
+def exercise(lab, family, count, expect_worker):
     sender = lab.node(f"tx{family}")
     receiver = lab.node(f"rx{family}")
     lab.link(sender, receiver, ("192.0.2.1/24", "192.0.2.2/24"),
              ("2001:db8::1/64", "2001:db8::2/64"))
-    sender.start("new", config(1, family))
-    receiver.start("new", config(2, family))
+    sender.start("new", config(1, family, count))
+    receiver.start("new", config(2, family, count))
     lab.wait_up(sender, "session1", "Established")
     expected = prefixes(family)
 
@@ -79,12 +79,15 @@ def main():
     import netlab
 
     netlab.enter_namespace()
-    lab = netlab.Lab({"new": args.build.resolve() / "bird"})
-    try:
-        for family in (4, 6):
-            exercise(lab, family, not args.sync)
-    finally:
-        lab.close()
+    # Each family spans multiple UPDATEs with both small inline attributes
+    # and attributes large enough to submit to the encoder worker.
+    for count in (1, 80):
+        lab = netlab.Lab({"new": args.build.resolve() / "bird"})
+        try:
+            for family in (4, 6):
+                exercise(lab, family, count, count == 80 and not args.sync)
+        finally:
+            lab.close()
 
 
 if __name__ == "__main__":

@@ -2950,6 +2950,22 @@ bgp_update_next_hop(struct bgp_export_state *s, eattr *a, ea_list **to)
 
 #define MAX_ATTRS_LENGTH (end-buf+BGP_HEADER_LENGTH - 1024)
 
+/* A bucket only benefits from a synchronous copy if another UPDATE
+ * will use it. The asynchronous encoder may already own a cached copy. */
+static inline void
+bgp_cache_remaining_attrs(struct bgp_write_state *state, struct bgp_bucket *bucket,
+                          const byte *attrs, uint length)
+{
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  if (state->sham || state->mpls || !length || bucket->encoded || bgp_bucket_empty(bucket))
+    return;
+
+  bucket->encoded = mb_alloc(state->channel->pool, length);
+  bucket->encoded_len = length;
+  memcpy(bucket->encoded, attrs, length);
+#endif
+}
+
 static byte *
 bgp_create_ip_reach(struct bgp_write_state *s, struct bgp_bucket *buck, byte *buf, byte *end)
 {
@@ -2976,6 +2992,7 @@ bgp_create_ip_reach(struct bgp_write_state *s, struct bgp_bucket *buck, byte *bu
   put_u16(buf+2, la);
 
   lr = bgp_encode_nlri(s, buck, buf+4+la, end);
+  bgp_cache_remaining_attrs(s, buck, buf+4, la);
 
   return buf+4+la+lr;
 }
@@ -3030,6 +3047,7 @@ bgp_create_mp_reach(struct bgp_write_state *s, struct bgp_bucket *buck, byte *bu
 
   /* Encode the NLRI */
   lr = bgp_encode_nlri(s, buck, pos, end - la);
+  bgp_cache_remaining_attrs(s, buck, abuf, la);
   pos += lr;
 
   /* End of MP_REACH_NLRI atribute, update data length */
