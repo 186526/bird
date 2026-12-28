@@ -68,11 +68,20 @@ pipe_rt_notify(struct proto *P, struct channel *src_ch, net *n, rte *new, rte *o
     {
       src = new->src;
 
-      a = alloca(rta_size(new->attrs));
-      memcpy(a, new->attrs, rta_size(new->attrs));
-
-      a->cached = 0;
-      a->hostentry = NULL;
+      rta *input = new->attrs;
+      /* The export filter has already run. The destination owns a
+       * reference, just as if it had interned a fresh attribute copy. */
+      if (rta_is_cached(input) && !input->hostentry && !input->nh.next &&
+          !input->nh.labels && !dst->proto->mpls_map &&
+          !ea_find(input->eattrs, EA_MPLS_LABEL))
+        a = rta_clone(input);
+      else
+      {
+        a = alloca(rta_size(input));
+        memcpy(a, input, rta_size(input));
+        a->cached = 0;
+        a->hostentry = NULL;
+      }
       e = rte_get_temp(a, src);
     }
   else
