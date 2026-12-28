@@ -9,6 +9,7 @@ import argparse
 from contextlib import ExitStack
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 import selectors
 import socket
@@ -245,7 +246,11 @@ def exercise(args, server, suite, replay):
             require(reply and max(code for code, _ in reply) < 8000, f"{command}: {reply[:4]}")
             phases[phase] = checker.phase(phase, receive(selector, begin))
         require(server.show("show protocols").count("Established") == args.sessions, "lost sessions")
-    return phases
+        info = server.show("show protocols all")
+        matches = re.findall(r"Export reuse:\s+(\d+)/(\d+) hits, (\d+) bytes", info)
+        reuse = [dict(hits=int(hits), lookups=int(total), bytes=int(size))
+                 for hits, total, size in matches]
+    return phases, reuse
 
 
 def main():
@@ -258,10 +263,10 @@ def main():
     netlab.enter_namespace()
     lab = netlab.Lab({"new": str(args.new.resolve())})
     try:
-        phases = exercise(args, lab.node("dut"), bgp_sessions, bgp_replay)
+        phases, reuse = exercise(args, lab.node("dut"), bgp_sessions, bgp_replay)
     finally:
         lab.close()
-    report = dict(binary=str(args.new), sessions=args.sessions, routes=args.routes, phases=phases)
+    report = dict(binary=str(args.new), sessions=args.sessions, routes=args.routes, phases=phases, reuse=reuse)
     args.out.parent.mkdir(exist_ok=True, parents=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
 
