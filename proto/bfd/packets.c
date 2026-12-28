@@ -510,7 +510,8 @@ bfd_open_tx_sk(struct bfd_proto *p, ip_addr local, struct iface *ifa)
   if (sk_open(sk) < 0)
     goto err;
 
-  sk_start(sk);
+  /* Without a TX hook, sk_send_to() never leaves a datagram queued.
+   * This socket has no RX hook either, so it needs no poll entry. */
   return sk;
 
 err:
