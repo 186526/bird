@@ -1619,6 +1619,21 @@ ospf_ext_spf(struct ospf_proto *p)
   }
 }
 
+/* Both SPF passes visit the route and its previous state in hash order. */
+static inline void
+ospf_prefetch_route(struct fib *fib, uint slot)
+{
+  if ((fib->entries < 4096) || (slot + 8 >= fib->hash_size))
+    return;
+
+  ort *route = fib_node_to_user(fib, fib->hash_table[slot + 8]);
+  if (route)
+  {
+    __builtin_prefetch(route);
+    __builtin_prefetch(&route->old_rta);
+  }
+}
+
 /* Cleanup of routing tables and data */
 void
 ospf_rt_reset(struct ospf_proto *p)
@@ -1629,6 +1644,7 @@ ospf_rt_reset(struct ospf_proto *p)
   /* Reset old routing table */
   FIB_WALK(&p->rtf, ort, ri)
   {
+    ospf_prefetch_route(&p->rtf, p->rtf.hash_size - count_ - 1);
     ri->area_net = 0;
     ri->keep = 0;
     reset_ri(ri);
@@ -2029,6 +2045,8 @@ rt_sync(struct ospf_proto *p)
 again1:
   FIB_ITERATE_START(fib, &fit, ort, nf)
   {
+    ospf_prefetch_route(fib, hpos_);
+
     /* Sanity check of next-hop addresses, failure should not happen */
     if (nf->n.type)
     {
