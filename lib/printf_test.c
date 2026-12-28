@@ -9,6 +9,7 @@
 #include "test/birdtest.h"
 
 #include "lib/string.h"
+#include "lib/timer.h"
 
 #define BSPRINTF(nw, res, buf, fmt, ...) \
   do { \
@@ -179,6 +180,25 @@ t_fmt_order(void)
   return 1;
 }
 
+static int
+t_iso_short(void)
+{
+  const char *formats[] = { "%T", "%T.%3f", "%T.%6f" };
+  const char *expanded[] = { "%H:%M:%S", "%H:%M:%S.%3f", "%H:%M:%S.%6f" };
+  const btime times[] = { 0, 1, 999, 1000, 999999, 86399999999LL, 1710054000123456LL };
+
+  for (uint format = 0; format < ARRAY_SIZE(formats); format++)
+    for (uint index = 0; index < ARRAY_SIZE(times); index++)
+    {
+      char expected[32], actual[16];
+      bt_assert(tm_format_real_time(expected, sizeof(expected), expanded[format], times[index]));
+      bt_assert(tm_format_real_time(actual, sizeof(actual), formats[format], times[index]));
+      bt_assert(!strcmp(actual, expected));
+      bt_assert(!tm_format_real_time(actual, strlen(expected), formats[format], times[index]));
+    }
+  return 1;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -187,6 +207,7 @@ main(int argc, char *argv[])
   bt_test_suite(t_simple, "printf without varargs");
   bt_test_suite(t_router_id, "print router id");
   bt_test_suite(t_time, "print time");
+  bt_test_suite(t_iso_short, "ISO short route timestamps");
   bt_test_suite(t_bstrcmp, "bstrcmp");
   bt_test_suite(t_fmt_order, "fmt_order");
 

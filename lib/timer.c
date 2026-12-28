@@ -353,6 +353,49 @@ strfusec(char *buf, int size, const char *fmt, uint usec)
   return str - buf;
 }
 
+static inline void
+tm_two_digits(char *out, uint value)
+{
+  out[0] = '0' + value / 10;
+  out[1] = '0' + value % 10;
+}
+
+/* Keep localtime_r() for time zones and leap seconds. Only the three
+ * fixed-width ISO short formats bypass the general format parser. */
+static int
+tm_short_time(char *out, const struct tm *local, const char *fmt, uint usec)
+{
+  uint digits;
+  if (!strcmp(fmt, "%T.%3f"))
+    digits = 3;
+  else if (!strcmp(fmt, "%T.%6f"))
+    digits = 6;
+  else if (!strcmp(fmt, "%T"))
+    digits = 0;
+  else
+    return 0;
+
+  tm_two_digits(out, local->tm_hour);
+  out[2] = ':';
+  tm_two_digits(out + 3, local->tm_min);
+  out[5] = ':';
+  tm_two_digits(out + 6, local->tm_sec);
+  out[8] = 0;
+  if (digits)
+  {
+    out[8] = '.';
+    if (digits == 3)
+      usec /= 1000;
+    out[9 + digits] = 0;
+    while (digits)
+    {
+      out[8 + digits--] = '0' + usec % 10;
+      usec /= 10;
+    }
+  }
+  return 1;
+}
+
 int
 tm_format_real_time(char *x, size_t max, const char *fmt, btime t)
 {
@@ -363,6 +406,9 @@ tm_format_real_time(char *x, size_t max, const char *fmt, btime t)
   struct tm tm;
   if (!localtime_r(&ts, &tm))
     return 0;
+
+  if ((max >= 16) && (t2 >= 0) && tm_short_time(x, &tm, fmt, t2))
+    return 1;
 
   size_t tbuf_size = MIN(max, 4096);
   byte *tbuf = alloca(tbuf_size);
