@@ -2059,7 +2059,8 @@ HASH_DEFINE_REHASH_FN(PXH, struct bgp_prefix)
 void
 bgp_init_prefix_table(struct bgp_channel *c)
 {
-  if (!(c->cf->add_path & BGP_ADD_PATH_TX) && (c->afi == BGP_AF_IPV4))
+  if (!(c->cf->add_path & BGP_ADD_PATH_TX) &&
+      ((c->afi == BGP_AF_IPV4) || (c->afi == BGP_AF_IPV6)))
     return bgp_tx_init(c);
 
   HASH_INIT(c->prefix_hash, c->pool, 8);
