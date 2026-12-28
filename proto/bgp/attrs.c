@@ -25,6 +25,7 @@
 #include "lib/unaligned.h"
 
 #include "bgp.h"
+#include "txqueue.h"
 
 #if defined(CONFIG_BGP_OPTIMIZATIONS) && defined(CONFIG_AUX_WORKERS)
 #include <stdatomic.h>
@@ -1830,7 +1831,7 @@ bgp_encode_bucket(struct bgp_write_state *s, struct bgp_bucket *bucket, byte *bu
 #endif
   int len = bgp_encode_attrs(s, bucket->eattrs, buf, end);
 #ifdef CONFIG_BGP_OPTIMIZATIONS
-  if (!s->sham && !s->mpls && len > 0 && HEAD(bucket->prefixes) != TAIL(bucket->prefixes))
+  if (!s->sham && !s->mpls && len > 0 && (bucket->compact ? bucket->first != bucket->last : HEAD(bucket->prefixes) != TAIL(bucket->prefixes)))
   {
     bucket->encoded_len = len;
     bucket->encoded = mb_alloc(s->channel->pool, len);
@@ -1914,6 +1915,18 @@ bgp_free_bucket_table(struct bgp_channel *c)
   c->withdraw_bucket = NULL;
 }
 
+static inline void
+bgp_bucket_init(struct bgp_channel *channel, struct bgp_bucket *bucket)
+{
+  if (channel->txq)
+  {
+    bucket->compact = 1;
+    bucket->queue = channel->txq;
+  }
+  else
+    init_list(&bucket->prefixes);
+}
+
 static struct bgp_bucket *
 bgp_get_bucket(struct bgp_channel *c, ea_list *new)
 {
@@ -1941,7 +1954,7 @@ bgp_get_bucket(struct bgp_channel *c, ea_list *new)
 
   /* Create the bucket */
   b = bgp_alloc_bucket(c, size);
-  init_list(&b->prefixes);
+  bgp_bucket_init(c, b);
   b->hash = hash;
 
   /* Copy list of extended attributes */
@@ -1980,7 +1993,7 @@ bgp_get_withdraw_bucket(struct bgp_channel *c)
   if (!c->withdraw_bucket)
   {
     c->withdraw_bucket = mb_allocz(c->pool, sizeof(struct bgp_bucket) + sizeof(ea_list));
-    init_list(&c->withdraw_bucket->prefixes);
+    bgp_bucket_init(c, c->withdraw_bucket);
   }
 
   return c->withdraw_bucket;
@@ -2014,6 +2027,9 @@ bgp_withdraw_bucket(struct bgp_channel *c, struct bgp_bucket *b)
   struct bgp_bucket *wb = bgp_get_withdraw_bucket(c);
 
   log(L_ERR "%s: Attribute list too long", p->p.name);
+  if (b->compact)
+    return bgp_tx_withdraw(c, b);
+
   while (!EMPTY_LIST(b->prefixes))
   {
     struct bgp_prefix *px = HEAD(b->prefixes);
@@ -2043,6 +2059,9 @@ HASH_DEFINE_REHASH_FN(PXH, struct bgp_prefix)
 void
 bgp_init_prefix_table(struct bgp_channel *c)
 {
+  if (!(c->cf->add_path & BGP_ADD_PATH_TX) && (c->afi == BGP_AF_IPV4))
+    return bgp_tx_init(c);
+
   HASH_INIT(c->prefix_hash, c->pool, 8);
 
   uint alen = net_addr_length[c->c.net_type];
@@ -2052,6 +2071,9 @@ bgp_init_prefix_table(struct bgp_channel *c)
 void
 bgp_free_prefix_table(struct bgp_channel *c)
 {
+  if (c->txq)
+    return bgp_tx_free(c);
+
   HASH_FREE(c->prefix_hash);
 
   rfree(c->prefix_slab);
@@ -2396,7 +2418,7 @@ bgp_origin_lookup(struct bgp_proto *peer, struct bgp_channel *channel, rte *rout
   uint interface = link ? link->index : 0;
   if ((slot->attrs != attrs) || (slot->source_id != route->src->global_id) ||
       (slot->from_bgp != (source->proto == &proto_bgp)) ||
-      (slot->bucket && EMPTY_LIST(slot->bucket->prefixes)) ||
+      (slot->bucket && bgp_bucket_empty(slot->bucket)) ||
       (slot->generation != source->last_state_change) || (slot->interface != interface))
   {
     bgp_forget_origin(slot);
@@ -2489,8 +2511,13 @@ bgp_rt_notify(struct proto *P, struct channel *C, net *n, rte *new, rte *old)
     path = old->src->global_id;
   }
 
-  px = bgp_get_prefix(c, n->n.addr, c->add_path_tx ? path : 0);
-  add_tail(&buck->prefixes, &px->buck_node);
+  if (c->txq)
+    bgp_tx_put(c, buck, n->n.addr);
+  else
+  {
+    px = bgp_get_prefix(c, n->n.addr, c->add_path_tx ? path : 0);
+    add_tail(&buck->prefixes, &px->buck_node);
+  }
 
   /* The channel stays scheduled until bgp_create_update() drains it.
    * A blocked socket continues from its TX hook. */

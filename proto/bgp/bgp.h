@@ -453,6 +453,7 @@ struct bgp_channel {
   struct bgp_bucket *withdraw_bucket;	/* Withdrawn routes */
   list bucket_queue;			/* Queue of buckets to send (struct bgp_bucket) */
 
+  struct bgp_txq *txq;
   HASH(struct bgp_prefix) prefix_hash;	/* Prefixes to be sent */
   slab *bucket_slab;                  /* Small queued announcements */
   slab *prefix_slab;			/* Slab holding prefix nodes */
@@ -488,8 +489,15 @@ struct bgp_prefix {
 struct bgp_bucket {
   node send_node;			/* Node in send queue */
   struct bgp_bucket *next;		/* Node in bucket hash table */
-  list prefixes;			/* Prefixes in this bucket (struct bgp_prefix) */
+  union {
+    list prefixes;
+    struct {
+      struct bgp_txq *queue;
+      u32 first, last;
+    };
+  };
   u32 hash;				/* Hash over extended attributes */
+  byte compact;
   byte pooled;
   u16 origin_slot;                     /* One-based reverse index, zero if unbound */
 #ifdef CONFIG_BGP_OPTIMIZATIONS

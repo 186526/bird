@@ -27,6 +27,7 @@
 #include "filter/compiler.h"
 
 #include "bgp.h"
+#include "txqueue.h"
 #include "proto/bmp/bmp.h"
 
 
@@ -2930,6 +2931,8 @@ bgp_get_af_desc(u32 afi)
 static inline uint
 bgp_encode_nlri(struct bgp_write_state *s, struct bgp_bucket *buck, byte *buf, byte *end)
 {
+  if (buck->compact)
+    return bgp_tx_encode(buck, buf, end - buf, BGP_NLRI_MAX);
   return s->channel->desc->encode_nlri(s, buck, buf, end - buf);
 }
 
@@ -3201,7 +3204,7 @@ again: ;
   };
 
   /* Try unreachable bucket */
-  if ((buck = c->withdraw_bucket) && !EMPTY_LIST(buck->prefixes))
+  if ((buck = c->withdraw_bucket) && !bgp_bucket_empty(buck))
   {
     res = (c->afi == BGP_AF_IPV4) && !c->ext_next_hop ?
       bgp_create_ip_unreach(&s, buck, buf, end):
@@ -3216,7 +3219,7 @@ again: ;
     buck = HEAD(c->bucket_queue);
 
     /* Cleanup empty buckets */
-    if (EMPTY_LIST(buck->prefixes))
+    if (bgp_bucket_empty(buck))
     {
       bgp_free_bucket(c, buck);
       lp_restore(tmp_linpool, &tmpp);
@@ -3227,7 +3230,7 @@ again: ;
       bgp_create_ip_reach(&s, buck, buf, end):
       bgp_create_mp_reach(&s, buck, buf, end);
 
-    if (EMPTY_LIST(buck->prefixes))
+    if (bgp_bucket_empty(buck))
       bgp_free_bucket(c, buck);
     else
       bgp_defer_bucket(c, buck);
@@ -3240,6 +3243,8 @@ again: ;
 
     goto done;
   }
+
+  bgp_tx_reset(c);
 
   /* A full drain needs no rehash walk. Retain enough prefix slots for
    * a normal refeed and avoid shrinking on each individual withdrawal. */
