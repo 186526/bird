@@ -955,6 +955,7 @@ bgp_close_conn(struct bgp_conn *conn)
   DBG("BGP: Closing connection\n");
   conn->packets_to_send = 0;
   conn->channels_to_send = 0;
+  conn->tx_resume = conn->tx_end = 0;
   rfree(conn->connect_timer);
   conn->connect_timer = NULL;
   rfree(conn->keepalive_timer);
@@ -1399,6 +1400,8 @@ bgp_conn_enter_close_state(struct bgp_conn *conn)
   struct bgp_proto *p = conn->bgp;
   int os = conn->state;
 
+  /* Finish only the frame already being written, then send NOTIFICATION. */
+  conn->tx_end = 0;
   bgp_conn_set_state(conn, BS_CLOSE);
   tm_stop(conn->keepalive_timer);
   conn->sk->rx_hook = NULL;
@@ -1774,6 +1777,7 @@ bgp_setup_conn(struct bgp_proto *p, struct bgp_conn *conn)
 
   conn->packets_to_send = 0;
   conn->channels_to_send = 0;
+  conn->tx_resume = conn->tx_end = 0;
   conn->last_channel = 0;
   conn->last_channel_count = 0;
 

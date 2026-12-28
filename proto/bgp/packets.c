@@ -3657,29 +3657,117 @@ found:
   return p->channel_map[i];
 }
 
-static inline int
-bgp_send(struct bgp_conn *conn, uint type, uint len)
+static inline void
+bgp_finish_packet(struct bgp_conn *conn, byte *buf, uint type, uint len)
 {
-  sock *sk = conn->sk;
-  byte *buf = sk->tbuf;
-
   conn->bgp->stats.tx_messages++;
   conn->bgp->stats.tx_bytes += len;
 
   memset(buf, 0xff, BGP_HDR_MARKER_LENGTH);
   put_u16(buf+16, len);
   buf[18] = type;
+}
 
-  int success = sk_send(sk, len);
-  if (success && ((conn->state == BS_ESTABLISHED) || (conn->state == BS_OPENCONFIRM)))
+static inline void
+bgp_send_progress(struct bgp_conn *conn)
+{
+  if ((conn->state == BS_ESTABLISHED) || (conn->state == BS_OPENCONFIRM))
     bgp_start_timer(conn->send_hold_timer, conn->send_hold_time);
+}
 
-  return success;
+static int
+bgp_flush_packets(struct bgp_conn *conn, uint len)
+{
+  sock *sk = conn->sk;
+  int result = sk_send(sk, len);
+  if (result < 0)
+    return result;
+
+  if (result > 0)
+  {
+    bgp_send_progress(conn);
+    return result;
+  }
+
+  /* On backpressure, arrange for bgp_tx() to run as soon as the
+   * first unfinished message completes, even if more are queued. */
+  uint sent = sk->ttx - sk->tbuf;
+  uint resume = get_u16(sk->tbuf + BGP_MSG_HDR_LENGTH_POS);
+  if (sent >= resume)
+  {
+    bgp_send_progress(conn);
+    while (sent >= resume)
+      resume += get_u16(sk->tbuf + resume + BGP_MSG_HDR_LENGTH_POS);
+  }
+
+  if (resume < len)
+  {
+    conn->tx_resume = resume;
+    conn->tx_end = len;
+    sk->tpos = sk->tbuf + resume;
+  }
+
+  return 0;
+}
+
+static inline int
+bgp_send(struct bgp_conn *conn, uint type, uint len)
+{
+  bgp_finish_packet(conn, conn->sk->tbuf, type, len);
+  return bgp_flush_packets(conn, len);
+}
+
+struct bgp_tx_budget {
+  uint left;
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  btime deadline;
+#endif
+};
+
+/* Combine complete UPDATEs for one TCP write without changing packet
+ * boundaries, the channel's 16-message turn or the event's message budget. */
+static int
+bgp_send_updates(struct bgp_conn *conn, struct bgp_channel *channel, uint used, struct bgp_tx_budget *budget)
+{
+#ifndef CONFIG_BGP_OPTIMIZATIONS
+  return bgp_send(conn, PKT_UPDATE, used);
+#else
+  sock *sk = conn->sk;
+  const uint capacity = 2 * BGP_MAX_MESSAGE_LENGTH;
+
+  if (conn->ext_messages || EMPTY_LIST(channel->bucket_queue))
+    return bgp_send(conn, PKT_UPDATE, used);
+
+  if (sk->tbsize < capacity)
+    sk_set_tbsize(sk, capacity);
+
+  bgp_finish_packet(conn, sk->tbuf, PKT_UPDATE, used);
+
+  while ((budget->left > 1) && (conn->last_channel_count < 16) &&
+	 (used + BGP_MAX_MESSAGE_LENGTH <= capacity) && !EMPTY_LIST(channel->bucket_queue))
+  {
+    if (current_time_now() >= budget->deadline)
+      break;
+
+    byte *next = sk->tbuf + used;
+    byte *end = bgp_create_update(channel, next + BGP_HEADER_LENGTH);
+    if (!end)
+      break;
+
+    bgp_finish_packet(conn, next, PKT_UPDATE, end - next);
+    used += end - next;
+    conn->last_channel_count++;
+    budget->left--;
+  }
+
+  return bgp_flush_packets(conn, used);
+#endif
 }
 
 /**
  * bgp_fire_tx - transmit packets
  * @conn: connection
+ * @budget: remaining message budget, including this one
  *
  * Whenever the transmit buffers of the underlying TCP connection
  * are free and we have any packets queued for sending, the socket functions
@@ -3688,7 +3776,7 @@ bgp_send(struct bgp_conn *conn, uint type, uint len)
  * and body and sending it to the connection.
  */
 static int
-bgp_fire_tx(struct bgp_conn *conn)
+bgp_fire_tx(struct bgp_conn *conn, struct bgp_tx_budget *budget)
 {
   struct bgp_proto *p = conn->bgp;
   struct bgp_channel *c;
@@ -3731,6 +3819,16 @@ bgp_fire_tx(struct bgp_conn *conn)
     bgp_start_timer(conn->keepalive_timer, conn->keepalive_time);
     return bgp_send(conn, PKT_KEEPALIVE, BGP_HEADER_LENGTH);
   }
+  else if (conn->tx_end)
+  {
+    /* The tail is already charged to the previous turn. A KEEPALIVE fits
+     * entirely in the completed frame, so it can still take priority. */
+    uint len = conn->tx_end - conn->tx_resume;
+    memmove(buf, buf + conn->tx_resume, len);
+    conn->tx_end = 0;
+    budget->left++;
+    return bgp_flush_packets(conn, len);
+  }
   else while (conn->channels_to_send)
   {
     c = bgp_get_channel_to_send(p, conn);
@@ -3753,7 +3851,7 @@ bgp_fire_tx(struct bgp_conn *conn)
     {
       end = bgp_create_update(c, pkt);
       if (end)
-	return bgp_send(conn, PKT_UPDATE, end - buf);
+	return bgp_send_updates(conn, c, end - buf, budget);
 
       /* No update to send, perhaps we need to send End-of-RIB or EoRR */
       c->packets_to_send = 0;
@@ -3818,22 +3916,22 @@ bgp_schedule_packet(struct bgp_conn *conn, struct bgp_channel *c, int type)
 static void
 bgp_drain_tx(struct bgp_conn *conn)
 {
+  struct bgp_tx_budget budget = { .left = 1024 };
 #ifdef CONFIG_BGP_OPTIMIZATIONS
-  btime deadline = current_time_now() + 10 MS_;
+  budget.deadline = current_time_now() + 10 MS_;
 #endif
-  uint max = 1024;
-  while (--max && (bgp_fire_tx(conn) > 0))
+  while (--budget.left && (bgp_fire_tx(conn, &budget) > 0))
   {
 #ifdef CONFIG_BGP_OPTIMIZATIONS
-    if (current_time_now() >= deadline)
+    if (current_time_now() >= budget.deadline)
     {
-      max = 0;
+      budget.left = 0;
       break;
     }
 #endif
   }
 
-  if (!max && !ev_active(conn->tx_ev))
+  if (!budget.left && !ev_active(conn->tx_ev))
     ev_schedule(conn->tx_ev);
 }
 
@@ -3850,8 +3948,7 @@ bgp_tx(sock *sk)
   struct bgp_conn *conn = sk->data;
 
   /* Pending message was passed to kernel */
-  if ((conn->state == BS_ESTABLISHED) || (conn->state == BS_OPENCONFIRM))
-    bgp_start_timer(conn->send_hold_timer, conn->send_hold_time);
+  bgp_send_progress(conn);
 
   DBG("BGP: TX hook\n");
   bgp_drain_tx(conn);

@@ -368,6 +368,7 @@ struct bgp_conn {
   byte *notify_data;
 
   uint hold_time, keepalive_time, send_hold_time;	/* Times calculated from my and neighbor's requirements */
+  u16 tx_resume, tx_end;		/* Remaining UPDATE boundaries after a short write */
 };
 
 struct bgp_listen_request {
