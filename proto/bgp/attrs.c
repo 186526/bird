@@ -2492,7 +2492,10 @@ bgp_rt_notify(struct proto *P, struct channel *C, net *n, rte *new, rte *old)
   px = bgp_get_prefix(c, n->n.addr, c->add_path_tx ? path : 0);
   add_tail(&buck->prefixes, &px->buck_node);
 
-  bgp_schedule_packet(p->conn, c, PKT_UPDATE);
+  /* The channel stays scheduled until bgp_create_update() drains it.
+   * A blocked socket continues from its TX hook. */
+  if (!(c->packets_to_send & (1 << PKT_UPDATE)))
+    bgp_schedule_packet(p->conn, c, PKT_UPDATE);
 }
 
 
