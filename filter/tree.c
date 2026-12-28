@@ -220,13 +220,23 @@ find_tree(const struct f_tree *t, const struct f_val *val)
     if (t->from.type == val->type) return find_indexed(t->index, val);
   }
 #endif
-  if ((val_compare(&(t->from), val) != 1) &&
-      (val_compare(&(t->to), val) != -1))
+  if ((val->type == T_INT) || (val->type == T_PAIR))
+  {
+    while (t && (t->from.type == val->type) && (t->to.type == val->type))
+    {
+      if (val->val.i < t->from.val.i)
+        t = t->left;
+      else if (val->val.i > t->to.val.i)
+        t = t->right;
+      else
+        return t;
+    }
+  }
+  if (!t) return NULL;
+  int order = val_compare(&t->from, val);
+  if ((order != 1) && (val_compare(&t->to, val) != -1))
     return t;
-  if (val_compare(&(t->from), val) == -1)
-    return find_tree(t->right, val);
-  else
-    return find_tree(t->left, val);
+  return find_tree(order == -1 ? t->right : t->left, val);
 }
 
 /**
