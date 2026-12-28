@@ -613,6 +613,58 @@ verdict(const struct f_line *line)
   return boolean_return(line);
 }
 
+#ifdef CONFIG_FILTER_IR_OPT
+static int edit_block(struct builder *, const struct f_line *, uint);
+
+/* An edit-only conditional is one atomic continuation unit. Both paths must
+ * finish on an empty stack before the caller can advance its checkpoint. */
+static int
+edit_condition(struct builder *builder, const struct f_line_item *item, uint depth)
+{
+  if (depth >= 8 || !branch(builder)) return 0;
+  struct predicate test = builder->pending;
+  builder->pending = (struct predicate) {};
+  resolve(builder, test.yes);
+  if (!edit_block(builder, item->i_FI_CONDITION.fl2, depth + 1)) return 0;
+
+  const struct f_line *otherwise = item->i_FI_CONDITION.fl3;
+  if (otherwise && otherwise->len)
+  {
+    /* A forward branch with identical destinations is an unconditional jump. */
+    if (builder->count + 2 >= BIRD_FC_SLOTS) return 0;
+    uint condition = builder->count;
+    builder->code[builder->count++] = (struct bird_fc_insn) { .op = FC_IMM, .imm = 1 };
+    uint jump = builder->count++;
+    resolve(builder, test.no);
+    builder->first_read = builder->count;
+    if (!edit_block(builder, otherwise, depth + 1)) return 0;
+    builder->code[jump] = (struct bird_fc_insn) { FC_BRANCH, condition, builder->count, builder->count };
+  }
+  else resolve(builder, test.no);
+
+  builder->first_read = builder->count;
+  return builder->count < BIRD_FC_SLOTS;
+}
+
+static int
+edit_block(struct builder *builder, const struct f_line *line, uint depth)
+{
+  if (!line || !line->len || line->len > BIRD_FC_SLOTS) return 0;
+  for (uint pos = 0; pos < line->len; pos++)
+  {
+    const struct f_line_item *step = line->items + pos;
+    if (step->fi_code == FI_CONSTANT && !builder->top && emit_edit(builder, line, &pos))
+      continue;
+    if (step->fi_code == FI_CONDITION)
+    {
+      if (!edit_condition(builder, step, depth)) return 0;
+    }
+    else if (!expression(builder, line, &pos, depth)) return 0;
+  }
+  return !builder->top && !has_edges(builder);
+}
+#endif
+
 /* Each accepted guard has either two terminating paths or one empty
  * fallthrough path. Only the latter is a legal interpreter checkpoint. */
 static int
@@ -626,6 +678,11 @@ lower_guard(struct builder *builder, const struct f_line_item *item, struct fc_p
     const struct f_line *otherwise = item->i_FI_CONDITION.fl3;
     yes = verdict(item->i_FI_CONDITION.fl2);
     no = verdict(otherwise);
+#ifdef CONFIG_FILTER_IR_OPT
+    const struct f_line *yes_body = item->i_FI_CONDITION.fl2;
+    if (!yes && yes_body && yes_body->len && yes_body->items[yes_body->len-1].fi_code != FI_DIE)
+      return edit_condition(builder, item, 0);
+#endif
     if (!no && otherwise && otherwise->len) return 0;
     if (!yes)
     {
