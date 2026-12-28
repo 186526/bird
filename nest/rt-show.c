@@ -106,6 +106,15 @@ rt_show_rte(struct cli *c, byte *ia, rte *e, struct rt_show_data *d, int primary
 }
 
 static inline int
+rt_show_plain_count(const struct rt_show_data *show)
+{
+  return (show->stats == 2) && !show->addr && !show->primary_only &&
+    !show->filtered && !show->damped && !show->export_mode &&
+    !show->tab->export_channel && !show->show_protocol &&
+    (show->filter == FILTER_ACCEPT);
+}
+
+static inline int
 rt_show_yield(struct rt_show_data *d)
 {
 #ifdef CONFIG_CLI_SCHEDULING
@@ -257,7 +266,7 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d, uint verdict)
       }
 
       d->show_counter++;
-      if (d->remaining) d->remaining--;
+      if (d->remaining && !rt_show_plain_count(d)) d->remaining--;
 
     skip:
       if (e != ee)
@@ -334,6 +343,68 @@ rt_show_exact(struct cli *c, struct rt_show_data *d)
   return 1;
 }
 
+/* The iterator stays detached only while processing this batch. A plain
+ * count has no filters or export callbacks that could mutate these nets. */
+static int
+rt_show_count_batch(struct cli *client, struct rt_show_data *show, struct fib *fib, uint limit)
+{
+  struct fib_iterator *cursor = &show->fit;
+  net *batch[64], *next = NULL;
+  uint used = 0;
+
+  FIB_ITERATE_START(fib, cursor, net, network)
+  {
+    if (used == limit)
+    {
+      next = network;
+      break;
+    }
+
+    if (!used)
+    {
+      uint end = MIN(cursor->hash + limit, fib->hash_size);
+      for (uint slot = cursor->hash + 1; slot < end; slot++)
+	__builtin_prefetch(fib->hash_table[slot]);
+    }
+
+    batch[used++] = network;
+    if (network->routes)
+    {
+      __builtin_prefetch(network->routes);
+      __builtin_prefetch(&network->routes->flags);
+    }
+  }
+  FIB_ITERATE_END;
+
+  uint visible = 0;
+  for (uint pos = 0; pos < used; pos++)
+  {
+    if (show->resume_net || rt_show_yield(show))
+    {
+      next = batch[pos];
+      break;
+    }
+
+    rte *head = batch[pos]->routes;
+    if (head && head->next)
+      rt_show_net(client, batch[pos], show, BIRD_FC_CONTINUE);
+    else
+    {
+      show->examined++;
+      visible += rte_is_valid(head);
+    }
+  }
+
+  show->rt_counter += visible;
+  show->show_counter += visible;
+  show->net_counter += visible;
+  if (next)
+    fit_put(cursor, &next->n);
+  else if (show->resume_net)
+    FIB_ITERATE_PUT_END(cursor);
+  return next || show->resume_net;
+}
+
 static void
 rt_show_cont(struct cli *c)
 {
@@ -405,7 +476,16 @@ rt_show_cont(struct cli *c)
     if (d->resume_net || rt_show_yield(d)) return;
   }
 
-  if (d->trie_walk)
+  if (rt_show_plain_count(d))
+  {
+    while (rt_show_count_batch(c, d, fib, MIN(max, 64)))
+    {
+      if (d->resume_net || rt_show_yield(d) || max <= 64)
+	return;
+      max -= 64;
+    }
+  }
+  else if (d->trie_walk)
   {
     /* Trie-based walk */
     net_addr addr;
