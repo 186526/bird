@@ -906,6 +906,51 @@ bmp_send_peer_up_notif_msg(struct bmp_proto *p, const struct bgp_proto *bgp,
   bmp_schedule_tx_packet(p, &payload);
 }
 
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+/* A conventional UPDATE carries one prefix here. Encode it in place without
+ * copying the stored attributes into a temporary BGP bucket. */
+static byte *
+bmp_encode_ip4(struct bmp_stream *stream, buffer *msg, const net_addr *network,
+               const rte *route)
+{
+  byte *body = msg->pos + BGP_HEADER_LENGTH;
+  byte *prefix = body + 2;
+  uint bits = net4_pxlen(network);
+  uint size = BYTES(bits);
+
+  if (route)
+  {
+    struct bgp_write_state state = {
+      .proto = stream->bgp, .channel = stream->sender, .pool = tmp_linpool,
+      .as4_session = 1, .sham = 1, .ignore_non_bgp_attrs = 1,
+    };
+    /* Match the attribute limit in bgp_create_ip_reach(). */
+    ea_list *attrs = route->attrs->eattrs;
+    byte *limit = msg->end - (1024 - BGP_HEADER_LENGTH);
+    struct lp_state saved;
+    lp_save(tmp_linpool, &saved);
+    int length = attrs ? bgp_encode_attrs(&state, attrs, body + 4, limit) : 0;
+    lp_restore(tmp_linpool, &saved);
+    if (length < 0)
+      return NULL;
+
+    put_u16(body, 0);
+    put_u16(body + 2, length);
+    prefix = body + 4 + length;
+  }
+  else
+  {
+    put_u16(body, 1 + size);
+    put_u16(prefix + 1 + size, 0);
+  }
+
+  ip4_addr address = ip4_hton(net4_prefix(network));
+  prefix[0] = bits;
+  memcpy(prefix + 1, &address, size);
+  return prefix + 1 + size + (route ? 0 : 2);
+}
+#endif
+
 static void
 bmp_route_monitor_notify(struct bmp_proto *p, struct bmp_stream *bs,
 			 const net_addr *n, const struct rte *new, const struct rte_src *src)
@@ -929,7 +974,14 @@ bmp_route_monitor_notify(struct bmp_proto *p, struct bmp_stream *bs,
   bmp_put_per_peer_hdr(&msg, &peer);
 
   bmp_buffer_need(&msg, BGP_MAX_EXT_MSG_LENGTH);
-  byte *pos = bgp_bmp_encode_rte(c, msg.pos + BGP_HEADER_LENGTH, msg.end, n, new, src);
+  byte *pos;
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  if (c->afi == BGP_AF_IPV4 && !c->add_path_rx &&
+      !bgp_find_af_caps(bgp->conn->remote_caps, c->afi)->ext_next_hop)
+    pos = bmp_encode_ip4(bs, &msg, n, new);
+  else
+#endif
+    pos = bgp_bmp_encode_rte(c, msg.pos + BGP_HEADER_LENGTH, msg.end, n, new, src);
   if (!pos)
   {
     log(L_WARN "%s: Cannot encode update for %N", p->p.name, n);
