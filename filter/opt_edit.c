@@ -77,6 +77,39 @@ parse_list(const struct f_line_item *items, uint available, struct fc_edit *edit
   }
 }
 
+/* Recognize first, first +/- delta and base + (first +/- delta).
+ * BIRD integers use unsigned arithmetic, including for an absent path. */
+static int
+parse_path_offset(const struct f_line_item *items, uint available, struct fc_edit *edit)
+{
+  uint base = is_constant(items, T_INT);
+  if (available < base + 4 || !reads_current(items + base) ||
+      items[base+1].i_FI_EA_GET.da.f_type != T_PATH ||
+      items[base+2].fi_code != FI_METHOD__T_PATH__first)
+    return 0;
+
+  uint pos = base + 3;
+  u32 offset = 0;
+  if (available - pos >= 3 && is_constant(items + pos, T_INT))
+  {
+    offset = items[pos++].i_FI_CONSTANT.val.val.i;
+    if (items[pos].fi_code == FI_SUBTRACT) offset = 0u - offset;
+    else if (items[pos].fi_code != FI_ADD) return 0;
+    pos++;
+  }
+  if (base)
+  {
+    if (available - pos < 2 || items[pos++].fi_code != FI_ADD) return 0;
+    offset += items->i_FI_CONSTANT.val.val.i;
+  }
+  if (items[pos].fi_code != FI_EA_SET) return 0;
+  edit->target = items + pos;
+  edit->operation = FI_EA_SET;
+  edit->offset = offset;
+  edit->path_code = items[base+1].i_FI_EA_GET.da.ea_code;
+  return 1;
+}
+
 int
 fc_parse_edit(const struct f_line *line, uint32_t *pos, struct fc_edit *edit)
 {
@@ -85,18 +118,22 @@ fc_parse_edit(const struct f_line *line, uint32_t *pos, struct fc_edit *edit)
   struct fc_edit result = {};
   if (available >= 2 && is_constant(items, T_INT) && items[1].fi_code == FI_EA_SET)
   {
-    const struct f_dynamic_attr target = items[1].i_FI_EA_SET.da;
-    if (target.type != EAF_TYPE_INT || target.f_type != T_INT) return 0;
     result.operation = FI_EA_SET;
     result.target = items + 1;
     result.operand = &items->i_FI_CONSTANT.val;
   }
-  else
+  else if (!parse_path_offset(items, available, &result))
   {
     if (!parse_list(items, available, &result)) return 0;
     const struct f_dynamic_attr source = items[1].i_FI_EA_GET.da;
     const struct f_dynamic_attr target = result.target->i_FI_EA_SET.da;
     if (source.ea_code != target.ea_code || source.f_type != target.f_type) return 0;
+  }
+
+  if (result.operation == FI_EA_SET)
+  {
+    const struct f_dynamic_attr target = result.target->i_FI_EA_SET.da;
+    if (target.type != EAF_TYPE_INT || target.f_type != T_INT) return 0;
   }
 
   *edit = result;
@@ -247,7 +284,14 @@ void
 fc_apply_edit(struct f_eval_ctx *ctx, const struct fc_edit *edit)
 {
   if (edit->operation == FI_EA_SET)
-    return fc_store_edit(ctx, edit->target, edit->operand->val.i);
+  {
+    if (edit->operand)
+      return fc_store_edit(ctx, edit->target, edit->operand->val.i);
+
+    uint first = 0;
+    as_path_get_first(read_data(ctx, edit->path_code), &first);
+    return fc_store_edit(ctx, edit->target, first + edit->offset);
+  }
 
   const adata *original = read_data(ctx, edit->target->i_FI_EA_SET.da.ea_code);
   const adata *result;

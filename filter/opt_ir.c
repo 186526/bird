@@ -343,6 +343,20 @@ inline_cases(struct builder *builder, const struct f_line *fn)
 }
 
 static int
+emit_edit(struct builder *builder, const struct f_line *line, uint *pos)
+{
+  if (has_edges(builder) || builder->count == BIRD_FC_SLOTS ||
+      builder->edit_count == BIRD_FC_SLOTS ||
+      !fc_parse_edit(line, pos, &builder->edits[builder->edit_count]))
+    return 0;
+
+  uint id = APPLY_EDIT | (builder->edit_count++ << 8);
+  builder->code[builder->count++] = (struct bird_fc_insn) { .op = FC_READ, .imm = id };
+  builder->first_read = builder->count;
+  return 1;
+}
+
+static int
 inline_call(struct builder *builder, const struct f_line_item *item, uint depth)
 {
   const struct f_line *fn = item->i_FI_CALL.sym->function;
@@ -359,15 +373,8 @@ inline_call(struct builder *builder, const struct f_line_item *item, uint depth)
   for (uint part = 0; part < fn->len - 1; part++)
   {
     const struct f_line_item *step = fn->items + part;
-    if (step->fi_code == FI_CONSTANT && builder->top == base && !has_edges(builder) &&
-        builder->count < BIRD_FC_SLOTS &&
-        fc_parse_edit(fn, &part, &builder->edits[builder->edit_count]))
-    {
-      uint id = APPLY_EDIT | (builder->edit_count++ << 8);
-      builder->code[builder->count++] = (struct bird_fc_insn) { .op = FC_READ, .imm = id };
-      builder->first_read = builder->count;
+    if (step->fi_code == FI_CONSTANT && builder->top == base && emit_edit(builder, fn, &part))
       continue;
-    }
     if (step->fi_code != FI_CONDITION)
     {
       if (!expression(builder, fn, &part, depth + 1)) return 0;
@@ -488,15 +495,25 @@ lower(struct builder *builder, struct fc_program *program)
       };
       return 1;
     }
-    if (item->fi_code != FI_CONDITION && item->fi_code != FI_RETURN)
+    if (item->fi_code == FI_CONDITION || item->fi_code == FI_RETURN)
+    {
+      int paths = lower_guard(builder, item);
+      if (!paths) break;
+      if (paths == 2) return 1;
+    }
+#ifdef CONFIG_FILTER_IR_OPT
+    else if (item->fi_code == FI_CONSTANT && !builder->top && emit_edit(builder, line, &pos))
+    {
+      /* The edit has consumed its entire expression. Resume after the store. */
+      if (builder->count == BIRD_FC_SLOTS) break;
+    }
+#endif
+    else
     {
       if (!expression(builder, line, &pos, 0)) break;
       continue;
     }
 
-    int paths = lower_guard(builder, item);
-    if (!paths) break;
-    if (paths == 2) return 1;
     checkpoint = builder->count;
     program->match_count = builder->match_count;
     program->case_count = builder->case_count;
