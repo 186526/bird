@@ -149,6 +149,8 @@ Linux user and network namespaces.
 
 ```sh
 python3 -B test/compiler.py --reloads 100
+python3 -B test/probes.py
+python3 -B test/match_slots.py
 python3 -B test/protocol_edits.py
 python3 -B test/cli_scheduling.py
 python3 -B test/next_hop_filtered.py
