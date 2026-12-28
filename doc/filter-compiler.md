@@ -92,7 +92,8 @@ can resume at the last empty-stack checkpoint on the taken path.
 
 Conditional and top-level BGP path, community and integer edits use ordered
 host calls. A large community can contain a value selected by integer case
-arms from the current configuration. The host accepts
+arms from the current configuration. Repeated wildcard intervals in pair
+sets keep the original case targets. The host accepts
 `bgp_path.first` plus or minus a constant, including
 `100 + (bgp_path.first - 65000)`, with unsigned 32-bit arithmetic.
 A helper call can write a route, so plugins must preserve call order and
@@ -159,6 +160,7 @@ python3 -B test/inline_args.py
 python3 -B test/log_guard.py
 python3 -B test/condition_edits.py
 python3 -B test/case_community.py
+python3 -B test/pair_runs.py
 python3 -B test/constant_reload.py --rounds 100
 python3 -B test/probes.py
 python3 -B test/match_slots.py

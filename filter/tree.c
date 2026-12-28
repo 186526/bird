@@ -13,9 +13,14 @@
 #include "filter/data.h"
 
 #if defined(CONFIG_FAST_HELPERS) || defined(CONFIG_FILTER_IR_OPT)
+struct pair_run {
+  u32 first, last, offset;
+};
+
 struct f_tree_index {
   uint base, size, ranges;
   bool dense;
+  const struct pair_run *runs;
   const struct f_tree *otherwise;
   const struct f_tree *entries[];
 };
@@ -71,6 +76,52 @@ tree_hash(const struct f_val *key)
 }
 
 static struct f_tree_index *
+index_pair_runs(struct f_tree **nodes, uint count)
+{
+  /* A wildcard in the first half of a community expands into up to
+   * 65536 intervals. Store consecutive congruent intervals as one run.
+   * Keep the node pointers because callers can need the exact case arm. */
+  struct pair_run runs[16];
+  uint used = 0;
+  for (uint pos = 0; pos < count; pos++)
+  {
+    u32 first = nodes[pos]->from.val.i, last = nodes[pos]->to.val.i;
+    if ((first >> 16) != (last >> 16)) return NULL;
+    if (pos && first - nodes[pos-1]->from.val.i == 65536 &&
+        last - nodes[pos-1]->to.val.i == 65536)
+      runs[used-1].last = last;
+    else
+    {
+      if (used == ARRAY_SIZE(runs)) return NULL;
+      runs[used++] = (struct pair_run) { first, last, pos };
+    }
+  }
+  if (used * 4 > count) return NULL;
+
+  struct f_tree_index *index = cfg_allocz(sizeof(*index) + count * sizeof(*nodes));
+  uint bytes = used * sizeof(*runs);
+  index->runs = memcpy(cfg_alloc(bytes), runs, bytes);
+  index->size = used;
+  memcpy(index->entries, nodes, count * sizeof(*nodes));
+  return index;
+}
+
+static const struct f_tree *
+find_pair_run(const struct f_tree_index *index, u32 key)
+{
+  for (uint pos = 0; pos < index->size; pos++)
+  {
+    const struct pair_run *run = index->runs + pos;
+    if (key > run->last) continue;
+    u32 low = key & 0xffff;
+    if (key < run->first || low < (run->first & 0xffff) || low > (run->last & 0xffff))
+      return NULL;
+    return index->entries[run->offset + ((key - (run->first & 0xffff0000)) >> 16)];
+  }
+  return NULL;
+}
+
+static struct f_tree_index *
 index_tree(struct f_tree **nodes, uint count)
 {
   if (count < 8 || count > (1u << 20)) return NULL;
@@ -84,6 +135,11 @@ index_tree(struct f_tree **nodes, uint count)
     const struct f_tree *node = nodes[pos];
     if (node->from.type != type || node->to.type != type) return NULL;
     ranges += !!val_compare(&node->from, &node->to);
+  }
+  if (type == T_PAIR && count >= 64)
+  {
+    struct f_tree_index *index = index_pair_runs(nodes, count);
+    if (index) return index;
   }
   uint size = 1;
   while (size < 2 * (count - ranges)) size *= 2;
@@ -118,6 +174,7 @@ find_indexed(const struct f_tree_index *index, const struct f_val *key)
     return slot < index->size ? index->entries[slot] : NULL;
   }
 #ifdef CONFIG_FAST_HELPERS
+  if (index->runs) return find_pair_run(index, key->val.i);
   uint slot = tree_hash(key) & (index->size - 1);
   while (index->entries[slot])
   {
