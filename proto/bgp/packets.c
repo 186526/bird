@@ -1796,12 +1796,30 @@ submit:
   return used;
 }
 
+/* bgp_decode_nlri() selects the main source before decoding each group.
+ * Treat-as-withdraw still needs bgp_rte_update() for per-route diagnostics. */
+static inline int
+bgp_plain_withdraw(const struct bgp_parse_state *state, const rta *attrs)
+{
+#ifdef CONFIG_BGP_OPTIMIZATIONS
+  const struct bgp_channel *channel = state->channel;
+  return !attrs && !state->reach_nlri_step && !state->err_withdraw &&
+    !state->add_path && !state->mpls && !channel->c.in_table && !channel->c.damping &&
+    (channel->afi == BGP_AF_IPV4 || channel->afi == BGP_AF_IPV6);
+#else
+  (void) state;
+  (void) attrs;
+  return 0;
+#endif
+}
+
 static void
 bgp_decode_nlri_ip4(struct bgp_parse_state *s, byte *pos, uint len, rta *a)
 {
+  const int withdraw = bgp_plain_withdraw(s, a);
   while (len)
   {
-    uint used = bgp_batch_ip(s, pos, len, a);
+    uint used = withdraw ? 0 : bgp_batch_ip(s, pos, len, a);
     if (used) { ADVANCE(pos, len, used); continue; }
     net_addr_ip4 net;
     u32 path_id = 0;
@@ -1841,7 +1859,10 @@ bgp_decode_nlri_ip4(struct bgp_parse_state *s, byte *pos, uint len, rta *a)
 
     // XXXX validate prefix
 
-    bgp_rte_update(s, (net_addr *) &net, path_id, a);
+    if (withdraw)
+      rte_update3(&s->channel->c, (net_addr *) &net, NULL, s->last_src);
+    else
+      bgp_rte_update(s, (net_addr *) &net, path_id, a);
   }
 }
 
@@ -1889,9 +1910,10 @@ bgp_encode_nlri_ip6(struct bgp_write_state *s, struct bgp_bucket *buck, byte *bu
 static void
 bgp_decode_nlri_ip6(struct bgp_parse_state *s, byte *pos, uint len, rta *a)
 {
+  const int withdraw = bgp_plain_withdraw(s, a);
   while (len)
   {
-    uint used = bgp_batch_ip(s, pos, len, a);
+    uint used = withdraw ? 0 : bgp_batch_ip(s, pos, len, a);
     if (used) { ADVANCE(pos, len, used); continue; }
     net_addr_ip6 net;
     u32 path_id = 0;
@@ -1931,7 +1953,10 @@ bgp_decode_nlri_ip6(struct bgp_parse_state *s, byte *pos, uint len, rta *a)
 
     // XXXX validate prefix
 
-    bgp_rte_update(s, (net_addr *) &net, path_id, a);
+    if (withdraw)
+      rte_update3(&s->channel->c, (net_addr *) &net, NULL, s->last_src);
+    else
+      bgp_rte_update(s, (net_addr *) &net, path_id, a);
   }
 }
 
