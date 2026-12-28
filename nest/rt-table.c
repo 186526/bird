@@ -3243,6 +3243,40 @@ rt_flush_feed(struct channel *channel, struct reload_batch *batch)
   batch->count = 0;
 }
 
+/* Only prefetch during this call. Notifications can change the table. */
+static uint
+rt_feed_prefetch(struct fib *fib, net *first)
+{
+  rte *routes[8];
+  uint count = 0;
+  uint start = net_hash(first->n.addr) >> fib->hash_shift;
+  uint end = MIN(start + ARRAY_SIZE(routes), fib->hash_size);
+
+  for (uint pos = start + 1; pos < end; pos++)
+    __builtin_prefetch(fib->hash_table[pos]);
+
+  for (uint pos = start; (pos < end) && (count < ARRAY_SIZE(routes)); pos++)
+  {
+    struct fib_node *node = (pos == start) ? &first->n : fib->hash_table[pos];
+    for (; node && (count < ARRAY_SIZE(routes)); node = node->next)
+    {
+      net *network = fib_node_to_user(fib, node);
+      routes[count++] = network->routes;
+      __builtin_prefetch(network->routes);
+    }
+  }
+
+  for (uint pos = 0; pos < count; pos++)
+    if (routes[pos])
+      __builtin_prefetch(routes[pos]->attrs);
+
+  for (uint pos = 0; pos < count; pos++)
+    if (routes[pos])
+      __builtin_prefetch(routes[pos]->attrs->eattrs);
+
+  return count;
+}
+
 /**
  * rt_feed_channel - advertise all routes to a channel
  * @c: channel to be fed
@@ -3262,6 +3296,7 @@ rt_feed_channel(struct channel *c)
 
   ASSERT(c->export_state == ES_FEEDING);
 
+  uint warm = 0;
   if (!c->feed_active)
     {
       FIB_ITERATE_INIT(fit, &c->table->fib);
@@ -3278,6 +3313,11 @@ rt_feed_channel(struct channel *c)
 	  FIB_ITERATE_PUT(fit);
 	  return 0;
 	}
+
+      if (!warm && (c->table->fib.entries >= 4096) && (c->ra_mode == RA_OPTIMAL))
+        warm = rt_feed_prefetch(&c->table->fib, n);
+      if (warm)
+        warm--;
 
       if ((c->ra_mode == RA_OPTIMAL) ||
 	  (c->ra_mode == RA_ACCEPTED) ||
