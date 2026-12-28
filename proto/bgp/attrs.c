@@ -1319,6 +1319,58 @@ bgp_export_attr(struct bgp_export_state *s, eattr *a, ea_list *to)
   to->attrs[to->count++] = *a;
 }
 
+/* Most exports add a few singleton overrides to a sorted RTA. Insert only
+ * the overrides and merge them with the tail. Preserve newest value, oldest
+ * originated flag and undef masking exactly as ea_do_prune() does. */
+static int
+bgp_merge_export(ea_list *attrs, ea_list *result)
+{
+  eattr *ordered[6];
+  uint changes = 0;
+  while (attrs && attrs->next)
+  {
+    if ((changes == ARRAY_SIZE(ordered)) || (attrs->count != 1))
+      return 0;
+    eattr *item = attrs->attrs;
+    uint pos = changes++;
+    while (pos && (ordered[pos - 1]->id > item->id))
+    {
+      ordered[pos] = ordered[pos - 1];
+      pos--;
+    }
+    ordered[pos] = item;
+    attrs = attrs->next;
+  }
+  if (!attrs || !(attrs->flags & EALF_SORTED) || (attrs->count > 16))
+    return 0;
+
+  *result = (ea_list) { .flags = EALF_SORTED };
+  uint base = 0, next = 0;
+  while ((base < attrs->count) || (next < changes))
+  {
+    eattr *first = ((next == changes) || ((base < attrs->count) &&
+      (attrs->attrs[base].id < ordered[next]->id))) ? &attrs->attrs[base] : ordered[next];
+    if ((EA_PROTO(first->id) == PROTOCOL_BGP) && !bgp_attr_known(EA_ID(first->id)))
+      return 0;
+
+    eattr *last = first;
+    while ((next < changes) && (ordered[next]->id == first->id))
+      last = ordered[next++];
+    while ((base < attrs->count) && (attrs->attrs[base].id == first->id))
+      last = &attrs->attrs[base++];
+    if (first->undef)
+      continue;
+
+    eattr *dest = &result->attrs[result->count++];
+    *dest = *first;
+    dest->originated = last->originated;
+    dest->fresh = 0;
+  }
+  if (result->count > 5)
+    result->flags |= EALF_BISECT;
+  return 1;
+}
+
 /**
  * bgp_export_attrs - export BGP attributes
  * @s: BGP export state
@@ -1337,8 +1389,20 @@ bgp_export_attrs(struct bgp_export_state *s, ea_list *attrs)
 {
   /* Merge the attribute list */
   ea_list *new = lp_alloc(s->pool, ea_scan(attrs));
-  ea_merge(attrs, new);
-  ea_sort(new);
+  if (!bgp_merge_export(attrs, new))
+  {
+    ea_merge(attrs, new);
+    ea_sort(new);
+  }
+#ifdef DEBUGGING
+  else
+  {
+    ea_list *reference = lp_alloc(s->pool, ea_scan(attrs));
+    ea_merge(attrs, reference);
+    ea_sort(reference);
+    ASSERT_DIE(ea_same(new, reference) && (new->flags == reference->flags));
+  }
+#endif
 
   uint i, count;
   count = new->count;
@@ -2255,6 +2319,28 @@ bgp_preexport(struct channel *C, rte *e)
   return 0;
 }
 
+/* The first five ordinary attributes are consecutive in a normalized list.
+ * Unmerged lists can hide a value behind undef and need the full lookup. */
+static inline void
+bgp_export_inputs(ea_list *attrs, eattr **inputs)
+{
+  if (attrs && (attrs->next || !(attrs->flags & EALF_SORTED)))
+  {
+    for (uint code = BA_ORIGIN; code <= BA_LOCAL_PREF; code++)
+      inputs[code] = bgp_find_attr(attrs, code);
+    return;
+  }
+
+  for (uint pos = 0; attrs && (pos < attrs->count); pos++)
+  {
+    eattr *item = &attrs->attrs[pos];
+    if (item->id > EA_CODE(PROTOCOL_BGP, BA_LOCAL_PREF))
+      break;
+    if ((item->id >= EA_CODE(PROTOCOL_BGP, BA_ORIGIN)) && !item->undef)
+      inputs[EA_ID(item->id)] = item;
+  }
+}
+
 static ea_list *
 bgp_update_attrs(struct bgp_proto *p, struct bgp_channel *c, rte *e, ea_list *attrs0, struct linpool *pool)
 {
@@ -2265,12 +2351,15 @@ bgp_update_attrs(struct bgp_proto *p, struct bgp_channel *c, rte *e, ea_list *at
   eattr *a;
   const adata *ad;
 
+  eattr *inputs[BA_LOCAL_PREF + 1] = {};
+  bgp_export_inputs(attrs0, inputs);
+
   /* ORIGIN attribute - mandatory, attach if missing */
-  if (! bgp_find_attr(attrs0, BA_ORIGIN))
+  if (! inputs[BA_ORIGIN])
     bgp_set_attr_u32(&attrs, pool, BA_ORIGIN, 0, src ? ORIGIN_INCOMPLETE : ORIGIN_IGP);
 
   /* AS_PATH attribute - mandatory */
-  a = bgp_find_attr(attrs0, BA_AS_PATH);
+  a = inputs[BA_AS_PATH];
   ad = a ? a->u.ptr : &null_adata;
 
   /* AS_PATH attribute - strip AS_CONFED* segments outside confederation */
@@ -2297,17 +2386,17 @@ bgp_update_attrs(struct bgp_proto *p, struct bgp_channel *c, rte *e, ea_list *at
     bgp_set_attr_ptr(&attrs, pool, BA_AS_PATH, 0, ad);
 
     /* MULTI_EXIT_DESC attribute - accept only if set in export filter */
-    a = bgp_find_attr(attrs0, BA_MULTI_EXIT_DISC);
+    a = inputs[BA_MULTI_EXIT_DISC];
     if (a && !a->fresh && !p->cf->allow_med)
       bgp_unset_attr(&attrs, pool, BA_MULTI_EXIT_DISC);
   }
 
   /* NEXT_HOP attribute - delegated to AF-specific hook */
-  a = bgp_find_attr(attrs0, BA_NEXT_HOP);
+  a = inputs[BA_NEXT_HOP];
   bgp_update_next_hop(&s, a, &attrs);
 
   /* LOCAL_PREF attribute - required for IBGP, attach if missing */
-  if (p->is_interior && ! bgp_find_attr(attrs0, BA_LOCAL_PREF))
+  if (p->is_interior && ! inputs[BA_LOCAL_PREF])
     bgp_set_attr_u32(&attrs, pool, BA_LOCAL_PREF, 0, p->cf->default_local_pref);
 
   /* AIGP attribute - accumulate local metric or originate new one */
