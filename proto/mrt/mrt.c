@@ -48,6 +48,7 @@
 #include "mrt.h"
 
 #include "nest/cli.h"
+#include "nest/rt-prefetch.h"
 #include "lib/aux_worker.h"
 #include "filter/filter.h"
 #include "proto/bgp/bgp.h"
@@ -813,6 +814,7 @@ mrt_scan(struct mrt_stream *stream)
 {
   struct mrt_table_dump_state *dump = &stream->dump;
   struct fib *fib = &dump->table->fib;
+  uint warm = 0;
   FIB_ITERATE_START(fib, &dump->fit, net, network)
   {
     if (mrt_yield(stream))
@@ -820,6 +822,10 @@ mrt_scan(struct mrt_stream *stream)
       FIB_ITERATE_PUT(&dump->fit);
       return;
     }
+
+    if (!warm && fib->entries >= 4096)
+      warm = rt_feed_prefetch(fib, network, hpos_);
+    if (warm) warm--;
 
     /* fit_get() can advance past a deleted network between steps. */
     if (!stream->resume || !net_equal(&stream->prefix.n, network->n.addr))
