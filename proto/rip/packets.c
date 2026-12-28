@@ -146,24 +146,24 @@ rip_get_auth_block(struct rip_iface *ifa, struct rip_packet *pkt)
 
 
 static inline void
-rip_put_block(struct rip_proto *p, byte *pos, struct rip_block *rte)
+rip_put_block(struct rip_proto *p, byte *pos, const struct rip_block *rte, const net_addr *network)
 {
   if (rip_is_v2(p))
   {
     struct rip_block_v2 *block = (void *) pos;
     block->family = rte->no_af ? 0 : htons(RIP_AF_IPV4);
     block->tag = htons(rte->tag);
-    block->network = ip4_hton(net4_prefix(&rte->net));
-    block->netmask = ip4_hton(ip4_mkmask(net4_pxlen(&rte->net)));
+    block->network = ip4_hton(net4_prefix(network));
+    block->netmask = ip4_hton(ip4_mkmask(net4_pxlen(network)));
     block->next_hop = ip4_hton(ipa_to_ip4(rte->next_hop));
     block->metric = htonl(rte->metric);
   }
   else /* RIPng */
   {
     struct rip_block_ng *block = (void *) pos;
-    block->prefix = ip6_hton(net6_prefix(&rte->net));
+    block->prefix = ip6_hton(net6_prefix(network));
     block->tag = htons(rte->tag);
-    block->pxlen = net6_pxlen(&rte->net);
+    block->pxlen = net6_pxlen(network);
     block->metric = rte->metric;
   }
 }
@@ -467,7 +467,7 @@ rip_send_request(struct rip_proto *p, struct rip_iface *ifa)
   }
 
   struct rip_block b = { .no_af = 1, .metric = p->infinity };
-  rip_put_block(p, pos, &b);
+  rip_put_block(p, pos, &b, &b.net);
   pos += RIP_BLOCK_LENGTH;
 
   rip_update_csn(p, ifa);
@@ -572,7 +572,7 @@ rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
       .tag = en->tag
     };
 
-    net_copy(&rte.net, en->n.addr);
+    const net_addr *network = en->n.addr;
 
     if (en->iface == ifa->iface)
       rte.next_hop = en->next_hop;
@@ -580,9 +580,12 @@ rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
     if (rip_is_v2(p) && (ifa->cf->version == RIP_V1))
     {
       /* Skipping subnets (i.e. not hosts, classful networks or default route) */
-      if (ip4_masklen(ip4_class_mask(net4_prefix(&rte.net))) != rte.net.pxlen)
+      if (ip4_masklen(ip4_class_mask(net4_prefix(network))) != network->pxlen)
 	goto next_entry;
 
+      /* Only RIPv1 needs a private prefix to clear the transmitted mask. */
+      net_copy_ip4((net_addr_ip4 *) &rte.net, (const net_addr_ip4 *) network);
+      network = &rte.net;
       rte.tag = 0;
       rte.net.pxlen = 0;
       rte.next_hop = IPA_NONE;
@@ -600,7 +603,7 @@ rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
 	goto next_entry;
     }
 
-    // TRACE(D_PACKETS, "    %N -> %I metric %d", &rte.net, rte.next_hop, rte.metric);
+    // TRACE(D_PACKETS, "    %N -> %I metric %d", network, rte.next_hop, rte.metric);
 
     /* RIPng next hop entry */
     if (rip_is_ng(p) && !ipa_equal(rte.next_hop, last_next_hop))
@@ -610,7 +613,7 @@ rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
       pos += RIP_BLOCK_LENGTH;
     }
 
-    rip_put_block(p, pos, &rte);
+    rip_put_block(p, pos, &rte, network);
     pos += RIP_BLOCK_LENGTH;
     send = 1;
 
