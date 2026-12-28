@@ -1992,7 +1992,7 @@ bgp_free_bucket(struct bgp_channel *c, struct bgp_bucket *b)
   if (b->origin_slot)
     bgp_forget_origin(&c->origins[b->origin_slot - 1]);
   rem_node(&b->send_node);
-  HASH_REMOVE2(c->bucket_hash, RBH, c->pool, b);
+  HASH_REMOVE(c->bucket_hash, RBH, b);
   bgp_dispose_bucket(b);
 }
 
@@ -2090,7 +2090,7 @@ void
 bgp_free_prefix(struct bgp_channel *c, struct bgp_prefix *px)
 {
   rem_node(&px->buck_node);
-  HASH_REMOVE2(c->prefix_hash, PXH, c->pool, px);
+  HASH_REMOVE(c->prefix_hash, PXH, px);
 
   if (c->prefix_slab)
     sl_free(px);

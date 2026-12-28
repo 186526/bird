@@ -3241,6 +3241,20 @@ again: ;
     goto done;
   }
 
+  /* A full drain needs no rehash walk. Retain enough prefix slots for
+   * a normal refeed and avoid shrinking on each individual withdrawal. */
+  if (!c->prefix_hash.count && (c->prefix_hash.order > 12))
+  {
+    HASH_FREE(c->prefix_hash);
+    HASH_INIT(c->prefix_hash, c->pool, 12);
+  }
+
+  if (!c->bucket_hash.count && (c->bucket_hash.order > 8))
+  {
+    HASH_FREE(c->bucket_hash);
+    HASH_INIT(c->bucket_hash, c->pool, 8);
+  }
+
   /* No more prefixes to send */
   return NULL;
 
