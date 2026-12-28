@@ -77,6 +77,11 @@ program counter and return the resulting verdict. The host emits a
 continuation only at an empty stack boundary. Restarting after a write
 or a log statement could duplicate effects.
 
+Within one filter compilation, equal scalar keys of the same type share a
+match slot. Sets and path masks share slots only for the same object.
+The host discards reusable read results after edits and at branch joins.
+Only slot numbers enter the code cache. A reload supplies the current keys.
+
 The current lowering handles scalar arithmetic and comparisons, selected
 route fields, a prefix set, AS path length and endpoints, short argumentless
 functions and consecutive guard clauses. Complete top-level BGP path,

@@ -120,13 +120,37 @@ matches_type(enum f_type type, const struct f_val *constant)
   }
 }
 
+#ifdef CONFIG_FILTER_IR_OPT
+/* Never walk large sets to compare keys. Pointers are local to this lowering
+ * pass; only the slot number becomes part of the compiled program. */
+static int
+same_match_key(const struct f_val *key, const struct f_val *other)
+{
+  if (key->type != other->type) return 0;
+  switch (key->type)
+  {
+  case T_SET: return key->val.t == other->val.t;
+  case T_PREFIX_SET: return key->val.ti == other->val.ti;
+  case T_PATH_MASK: return key->val.path_mask == other->val.path_mask;
+  default: return val_same(key, other);
+  }
+}
+#endif
+
 static int
 match_read(struct builder *builder, uint id, const struct f_val *constant, uint op)
 {
   if (op != FI_MATCH && op != FI_NOT_MATCH) return 0;
-  if (builder->match_count == BIRD_FC_SLOTS) return 0;
-  id |= builder->match_count << 24;
-  builder->matches[builder->match_count++] = constant;
+  uint slot = builder->match_count;
+#ifdef CONFIG_FILTER_IR_OPT
+  for (slot = 0; slot < builder->match_count; slot++)
+    if (same_match_key(constant, builder->matches[slot]))
+      break;
+#endif
+  if (slot == BIRD_FC_SLOTS) return 0;
+  if (slot == builder->match_count)
+    builder->matches[builder->match_count++] = constant;
+  id |= slot << 24;
   if (!push(builder, (struct bird_fc_insn) { .op = FC_READ, .imm = id }, T_BOOL))
     return 0;
   if (op == FI_MATCH) return 1;
