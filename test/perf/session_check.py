@@ -70,12 +70,17 @@ def announce_customer(peer, index, replay):
     peer.sendall(replay.Family(False).announce(attrs, hop, replay.nlri(customer(index))))
 
 
-def connect_all(stack, selector, clients, replay):
+def connect_all(stack, selector, clients, replay, server):
     for index in range(clients.sessions):
         source = clients.address(index + 1)
         peer = stack.enter_context(socket.create_connection(("10.0.0.1", 179), 10, (source, 0)))
         open_session(peer, index, replay)
         selector.register(peer, selectors.EVENT_READ, index)
+        # Stay below the reference daemon's eight pending accepts. The
+        # connection setup is outside all measured UPDATE intervals.
+        if (index + 1) % 6 == 0 or index + 1 == clients.sessions:
+            server.lab.wait(lambda: server.show("show protocols").count("Established") == index + 1,
+                            15, f"establish through peer {index}")
 
 
 def receive(selector, begin):
@@ -229,7 +234,7 @@ def exercise(args, server, suite, replay):
     with ExitStack() as stack:
         selector = stack.enter_context(selectors.DefaultSelector())
         begin = time.monotonic()
-        connect_all(stack, selector, clients, replay)
+        connect_all(stack, selector, clients, replay, server)
         # Let each peer finish its initial table feed before any customer
         # announcement. Otherwise a concurrent feed may repeat advertisements.
         for handshake in receive(selector, begin):
