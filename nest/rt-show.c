@@ -11,6 +11,7 @@
 
 #include "nest/bird.h"
 #include "nest/route.h"
+#include "nest/rt-prefetch.h"
 #include "nest/protocol.h"
 #include "nest/cli.h"
 #include "nest/iface.h"
@@ -539,9 +540,14 @@ rt_show_cont(struct cli *c)
   {
     /* fib-based walk */
     rte *batch[CONFIG_FILTER_BATCH_WIDTH];
-    uint used = 0;
+    uint used = 0, warm = 0;
     FIB_ITERATE_START(fib, it, net, n)
     {
+      if (d->stats == 2 && hpos_ + 16 < fib->hash_size)
+        __builtin_prefetch(fib->hash_table[hpos_ + 16]);
+      if (d->stats != 2 && !warm && fib->entries >= 4096)
+        warm = rt_feed_prefetch(fib, n, hpos_);
+      if (warm) warm--;
       if (!max-- || rt_show_yield(d))
       {
 	if (used) rt_show_batch(c, d, batch, used);
@@ -553,6 +559,7 @@ rt_show_cont(struct cli *c)
       else if (!d->export_mode && !n->routes->next && fc_can_batch(d->filter) &&
 	       rte_is_valid(n->routes))
       {
+        __builtin_prefetch(n->routes->attrs);
 	batch[used++] = n->routes;
 	if (used == ARRAY_SIZE(batch) || used >= d->remaining || d->examined + used >= 4096)
 	{
