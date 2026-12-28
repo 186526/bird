@@ -751,9 +751,20 @@ krt_init_scan(struct krt_proto *p)
   bmap_reset(&p->seen_map, 1024);
 }
 
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+struct nl_install_batch;
+void krt_nl_install(struct krt_proto *, struct nl_install_batch **, rte *);
+bool krt_nl_finish(struct krt_proto *, struct nl_install_batch *);
+static void krt_scan_timer_kick(struct krt_proto *);
+#endif
+
 static void
 krt_install_missing(struct krt_proto *p, struct rtable *table)
 {
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+  struct nl_install_batch *batch = NULL;
+#endif
+
   FIB_WALK(&table->fib, net, n)
   {
     if (krt_is_installed(p, n) && !bmap_test(&p->seen_map, n->routes->id))
@@ -764,7 +775,12 @@ krt_install_missing(struct krt_proto *p, struct rtable *table)
       if (new)
       {
 	krt_trace_in(p, new, "installing");
-	krt_replace_rte(p, n, new, NULL);
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+	if (p->initialized && rt_is_ip(table))
+	  krt_nl_install(p, &batch, new);
+	else
+#endif
+	  krt_replace_rte(p, n, new, NULL);
       }
 
       if (rt_free)
@@ -774,6 +790,10 @@ krt_install_missing(struct krt_proto *p, struct rtable *table)
     }
   }
   FIB_WALK_END;
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+  if (!krt_nl_finish(p, batch))
+    krt_scan_timer_kick(p);
+#endif
 }
 
 static void

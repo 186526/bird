@@ -1535,8 +1535,149 @@ nh_bufsize(struct nexthop *nh)
   return rv;
 }
 
+struct nl_install_batch;
+
+static inline void
+nl_route_sync(struct krt_proto *proto, uint id, int success)
+{
+  if (success)
+    bmap_set(&proto->sync_map, id);
+  else
+    bmap_clear(&proto->sync_map, id);
+}
+
+#ifdef BIRD_NETLINK_BATCH
+STATIC_ASSERT(BIRD_NETLINK_BATCH == 16 || BIRD_NETLINK_BATCH == 32 || BIRD_NETLINK_BATCH == 64);
+
+/* Only the missing-route pass has one add per network and no deletes.
+ * Filter temporaries expire between entries, so retain only bytes and IDs.
+ * A separate socket confines a lost ACK to this walk. */
+struct nl_install_batch {
+  int fd;
+  uint limit, count, used;
+  u32 seq;
+  u32 ids[BIRD_NETLINK_BATCH];
+  u32 data[65536 / sizeof(u32)];
+};
+
+static bool nl_batch_disabled;
+
+static struct nl_install_batch *
+nl_batch_open(void)
+{
+  int fd = socket(PF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (fd < 0)
+    return NULL;
+
+  int size = BIRD_NETLINK_BATCH * 4096, enabled = 1;
+  socklen_t len = sizeof(size);
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+  setsockopt(fd, SOL_NETLINK, NETLINK_EXT_ACK, &enabled, sizeof(enabled));
+  /* Capped ACKs omit the original payload on error. Budget 4 KiB per ACK
+   * including socket accounting and extended error attributes. */
+  if ((setsockopt(fd, SOL_NETLINK, NETLINK_CAP_ACK, &enabled, sizeof(enabled)) < 0) ||
+      (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, &len) < 0) || (size < 8192))
+  {
+    close(fd);
+    return NULL;
+  }
+
+  struct nl_install_batch *batch = mb_alloc(krt_pool, sizeof(*batch));
+  batch->fd = fd;
+  batch->limit = MIN(BIRD_NETLINK_BATCH, size / 4096);
+  batch->count = batch->used = batch->seq = 0;
+  return batch;
+}
+
+static bool
+nl_batch_collect(struct nl_install_batch *batch, u64 *success)
+{
+  u64 seen = 0;
+  uint remaining = batch->count;
+  u32 first = batch->seq - batch->count + 1;
+
+  /* The kernel handles RTM_NEWROUTE before sendto returns. Never block on
+   * a dropped response, even when the kernel failed to report ENOBUFS. */
+  for (uint attempt = 0; remaining && (attempt < batch->count); attempt++)
+  {
+    u32 buffer[1024];
+    struct sockaddr_nl sender;
+    socklen_t len = sizeof(sender);
+    ssize_t size;
+    do
+      size = recvfrom(batch->fd, buffer, sizeof(buffer), MSG_DONTWAIT | MSG_TRUNC,
+		      (struct sockaddr *) &sender, &len);
+    while ((size < 0) && (errno == EINTR));
+
+    if ((size <= 0) || ((size_t) size > sizeof(buffer)) || (len != sizeof(sender)) || sender.nl_pid)
+      return false;
+
+    uint available = size;
+    for (struct nlmsghdr *reply = (void *) buffer; NLMSG_OK(reply, available);
+	 reply = NLMSG_NEXT(reply, available))
+    {
+      uint slot = reply->nlmsg_seq - first;
+      if ((slot >= batch->count) || (NLMSG_ALIGN(reply->nlmsg_len) > available) ||
+	  (reply->nlmsg_type != NLMSG_ERROR) ||
+	  (reply->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))))
+	return false;
+
+      u64 bit = (u64) 1 << slot;
+      if (seen & bit)
+	return false;
+      seen |= bit;
+      remaining--;
+      if (!nl_error(reply, 0))
+	*success |= bit;
+    }
+    if (available)
+      return false;
+  }
+  return !remaining;
+}
+
+static void
+nl_batch_flush(struct krt_proto *proto, struct nl_install_batch *batch)
+{
+  if (!batch->count)
+    return;
+
+  struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
+  u64 success = 0;
+  ssize_t sent = sendto(batch->fd, batch->data, batch->used, 0, (struct sockaddr *) &kernel, sizeof(kernel));
+  if ((sent != batch->used) || !nl_batch_collect(batch, &success))
+  {
+    /* Do not replay uncertain adds. The next scan reconciles them, using
+     * single requests to avoid repeatedly scheduling a failed batch. */
+    log(L_WARN "KRT: Incomplete installation batch for %s, disabling batching and rescanning", proto->p.name);
+    nl_batch_disabled = true;
+  }
+  for (uint index = 0; index < batch->count; index++)
+    nl_route_sync(proto, batch->ids[index], (success >> index) & 1);
+  batch->used = batch->count = 0;
+}
+
+static bool
+nl_batch_queue(struct krt_proto *proto, struct nl_install_batch *batch, struct nlmsghdr *packet, uint id)
+{
+  uint size = NLMSG_ALIGN(packet->nlmsg_len);
+  if ((batch->count == batch->limit) || (size > sizeof(batch->data) - batch->used))
+    nl_batch_flush(proto, batch);
+
+  if (nl_batch_disabled || (size > sizeof(batch->data)))
+    return false;
+
+  packet->nlmsg_seq = ++batch->seq;
+  packet->nlmsg_len = size;
+  memcpy((byte *) batch->data + batch->used, packet, size);
+  batch->used += size;
+  batch->ids[batch->count++] = id;
+  return true;
+}
+#endif
+
 static int
-nl_send_route(struct krt_proto *p, rte *e, int op)
+nl_send_route(struct krt_proto *p, rte *e, int op, struct nl_install_batch *batch UNUSED)
 {
   eattr *ea;
   net *net = e->net;
@@ -1688,9 +1829,40 @@ nl_send_route(struct krt_proto *p, rte *e, int op)
     }
 
 done:
+#ifdef BIRD_NETLINK_BATCH
+  if (batch && nl_batch_queue(p, batch, &r->h, e->id))
+    return 1;
+#endif
   /* Ignore missing for DELETE */
   return nl_exchange(&r->h, (op == NL_OP_DELETE));
 }
+
+#ifdef BIRD_NETLINK_BATCH
+void
+krt_nl_install(struct krt_proto *proto, struct nl_install_batch **slot, rte *route)
+{
+  if (!*slot && !nl_batch_disabled)
+  {
+    *slot = nl_batch_open();
+    if (!*slot)
+      nl_batch_disabled = true;
+  }
+  int result = nl_send_route(proto, route, NL_OP_ADD, *slot);
+  if (result <= 0)
+    nl_route_sync(proto, route->id, !result);
+}
+
+bool
+krt_nl_finish(struct krt_proto *proto, struct nl_install_batch *batch)
+{
+  if (!batch)
+    return true;
+  nl_batch_flush(proto, batch);
+  close(batch->fd);
+  mb_free(batch);
+  return !nl_batch_disabled;
+}
+#endif
 
 static inline int
 nl_allow_replace(struct krt_proto *p, rte *new, rte *old)
@@ -1741,24 +1913,19 @@ krt_replace_rte(struct krt_proto *p, net *n UNUSED, rte *new, rte *old)
 
   if (old && new && nl_allow_replace(p, new, old))
   {
-    err = nl_send_route(p, new, NL_OP_REPLACE);
+    err = nl_send_route(p, new, NL_OP_REPLACE, NULL);
   }
   else
   {
     if (old)
-      nl_send_route(p, old, NL_OP_DELETE);
+      nl_send_route(p, old, NL_OP_DELETE, NULL);
 
     if (new)
-      err = nl_send_route(p, new, NL_OP_ADD);
+      err = nl_send_route(p, new, NL_OP_ADD, NULL);
   }
 
   if (new)
-  {
-    if (err < 0)
-      bmap_clear(&p->sync_map, new->id);
-    else
-      bmap_set(&p->sync_map, new->id);
-  }
+    nl_route_sync(p, new->id, !err);
 }
 
 
