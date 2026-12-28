@@ -930,9 +930,16 @@ ea_bloom(const ea_list *list UNUSED, const eattr *attr UNUSED)
   return 0;
 }
 
+#ifdef RTA_INDEX_STATS
+static void rta_show_stats(struct cli *);
+#endif
+
 void
 rta_show_sharing(struct cli *c UNUSED)
 {
+#ifdef RTA_INDEX_STATS
+  rta_show_stats(c);
+#endif
 #ifdef CONFIG_MEMORY_OPTIMIZATIONS
   cli_printf(c, -1018, "Shared attributes: %u bytes, peak %u, limit %u, bypassed %u",
 	     shared.bytes, shared.peak, SHARED_LIMIT, shared.skips);
@@ -1358,23 +1365,6 @@ ea_append(ea_list *to, ea_list *what)
  *	rta's
  */
 
-static uint rta_cache_count;
-static uint rta_cache_size = 32;
-static uint rta_cache_limit;
-static uint rta_cache_mask;
-static rta **rta_hash_table;
-
-static void
-rta_alloc_hash(void)
-{
-  rta_hash_table = mb_allocz(rta_pool, sizeof(rta *) * rta_cache_size);
-  if (rta_cache_size < 32768)
-    rta_cache_limit = rta_cache_size * 2;
-  else
-    rta_cache_limit = ~0;
-  rta_cache_mask = rta_cache_size - 1;
-}
-
 static inline uint
 rta_hash(rta *a)
 {
@@ -1426,6 +1416,18 @@ rta_copy(rta *o)
   return r;
 }
 
+#include "nest/rta-index.h"
+
+static void
+rta_alloc_hash(void)
+{
+  uint bytes = sizeof(rta *) * rta_cache_size;
+  rta_cache_mask = rta_cache_size - 1;
+  rta_cache_limit = RTA_CAN_SIZE(2 * rta_cache_size) ? 2 * rta_cache_size : ~0u;
+  rta_hash_table = mb_allocz(rta_pool, bytes);
+  RTA_COUNT(rta_record_size(bytes));
+}
+
 static inline void
 rta_insert(rta *r)
 {
@@ -1446,6 +1448,7 @@ rta_rehash(uint size)
   rta **oht = rta_hash_table;
 
   rta_cache_size = size;
+  RTA_COUNT(rta_stats.rebuilds++);
   DBG("Rehashing rta cache from %d to %d entries.\n", ohs, rta_cache_size);
   rta_alloc_hash();
   for(h=0; h<ohs; h++)
@@ -1467,6 +1470,25 @@ rta_rehash(uint size)
     malloc_trim(0);
   }
 #endif
+}
+
+static inline rta *
+rta_find_chain(rta *key, uint hash)
+{
+#ifdef RTA_INDEX_STATS
+  uint examined = 0;
+#endif
+  for (rta *entry = rta_hash_table[hash & rta_cache_mask]; entry; entry = entry->next)
+  {
+    RTA_COUNT(examined++);
+    if (entry->hash_key == hash && rta_same(entry, key))
+    {
+      RTA_COUNT(rta_record_depth(examined, 1));
+      return entry;
+    }
+  }
+  RTA_COUNT(rta_record_depth(examined, 0));
+  return NULL;
 }
 
 /**
@@ -1493,17 +1515,18 @@ rta_lookup(rta *o)
     ea_normalize(o->eattrs);
 
   h = rta_hash(o);
-  for(r=rta_hash_table[h & rta_cache_mask]; r; r=r->next)
-    if (r->hash_key == h && rta_same(r, o))
-      return rta_clone(r);
+  r = rta_find_chain(o, h);
+  if (r)
+    return rta_clone(r);
 
   r = rta_copy(o);
   r->hash_key = h;
   r->cached = 1;
   rt_lock_hostentry(r->hostentry);
+  rta_cache_count++;
+  RTA_COUNT(rta_stats.peak_count = MAX(rta_stats.peak_count, rta_cache_count));
   rta_insert(r);
-
-  if (++rta_cache_count > rta_cache_limit)
+  if (rta_cache_count > rta_cache_limit)
     rta_rehash(rta_cache_size * 2);
 
   return r;
@@ -1523,8 +1546,8 @@ rta__free(rta *a)
   ea_free(a->eattrs);
   a->cached = 0;
   sl_free(a);
-#ifdef CONFIG_MEMORY_OPTIMIZATIONS
-  if (rta_cache_size > 32 && rta_cache_count < rta_cache_size / 4)
+#if defined(CONFIG_MEMORY_OPTIMIZATIONS) || defined(RTA_INDEX_DYNAMIC)
+  if (rta_cache_size > RTA_MIN_SIZE && rta_cache_count < rta_cache_size / 4)
     rta_rehash(rta_cache_size / 2);
 #endif
 }

@@ -1,0 +1,112 @@
+/* bash test/rta_index.sh after building bird. */
+#include <stdio.h>
+#include <assert.h>
+#include "nest/rt-attr.c"
+#include "sysdep/unix/unix.h"
+
+/* ea_hash deliberately does not hash flags. These entries share a full
+ * hash, not just a short tag, but ea_same must distinguish them. */
+static rta *
+get_attribute(uint metric, byte flags)
+{
+  struct ea_one_attr_list list = {
+    .l = { .flags = EALF_SORTED, .count = 1 },
+    .a = { .id = EA_GEN_IGP_METRIC, .type = EAF_TYPE_INT, .flags = flags }
+  };
+  rta key = { .source = RTS_STATIC, .igp_metric = metric, .eattrs = &list.l };
+  return rta_lookup(&key);
+}
+
+static void
+check_collisions(void)
+{
+  rta *entries[24];
+  for (uint pos = 0; pos < ARRAY_SIZE(entries); pos++)
+  {
+    entries[pos] = get_attribute(0, pos);
+    assert(entries[pos]->hash_key == entries[0]->hash_key);
+    assert(entries[pos]->uc == 1 && entries[pos]->eattrs->attrs[0].flags == pos);
+  }
+
+  rta_free(entries[0]);
+  rta *last = get_attribute(0, 23);
+  assert(last == entries[23] && last->uc == 2);
+  rta_free(last);
+  entries[0] = get_attribute(0, 24);
+  for (uint pos = 0; pos < ARRAY_SIZE(entries); pos++)
+    rta_free(entries[pos]);
+  assert(!rta_cache_count);
+}
+
+static void
+check_resize(void)
+{
+  static rta *entries[80000];
+  for (uint pos = 0; pos < ARRAY_SIZE(entries); pos++)
+    entries[pos] = get_attribute(pos, 0);
+
+#if defined(RTA_INDEX_DYNAMIC)
+  assert(rta_cache_size > 32768);
+#else
+  assert(rta_cache_size == 32768);
+#endif
+  for (uint pos = 0; pos < ARRAY_SIZE(entries); pos++)
+  {
+    rta *again = get_attribute(pos, 0);
+    assert(again == entries[pos] && again->uc == 2);
+    assert(*again->pprev == again);
+    rta_free(again);
+    rta_free(entries[pos]);
+  }
+  assert(!rta_cache_count);
+#if defined(CONFIG_MEMORY_OPTIMIZATIONS) || defined(RTA_INDEX_DYNAMIC)
+  assert(rta_cache_size == RTA_MIN_SIZE);
+#endif
+}
+
+static void
+check_churn(void)
+{
+  rta *entries[1000];
+  for (uint pos = 0; pos < ARRAY_SIZE(entries); pos++)
+    entries[pos] = get_attribute(pos, 0);
+
+  for (uint round = 0; round < 200; round++)
+    for (uint pos = 0; pos < ARRAY_SIZE(entries); pos += 2)
+    {
+      rta_free(entries[pos]);
+      uint metric = pos + (round + 1) * ARRAY_SIZE(entries);
+      entries[pos] = get_attribute(metric, 0);
+      assert(entries[pos]->uc == 1 && entries[pos]->igp_metric == metric);
+      rta *stable = get_attribute(pos + 1, 0);
+      assert(stable == entries[pos + 1]);
+      rta_free(stable);
+    }
+
+  for (uint pos = 0; pos < ARRAY_SIZE(entries); pos++)
+    rta_free(entries[pos]);
+  assert(!rta_cache_count);
+}
+
+int
+main(void)
+{
+  resource_init();
+  ev_init_list(&global_event_list);
+  ev_init_list(&global_work_list);
+  log_switch(1, NULL, NULL);
+  rta_init();
+  check_collisions();
+  check_resize();
+  check_churn();
+#ifdef RTA_INDEX_STATS
+  assert(rta_stats.peak_count == 80000);
+#if defined(RTA_INDEX_DYNAMIC)
+  assert(rta_stats.peak_bytes <= RTA_INDEX_BUDGET);
+#endif
+  printf("PASS collisions, resize, churn, peak %u entries, %u rebuilds\n",
+         rta_stats.peak_count, rta_stats.rebuilds);
+#endif
+  rfree(rta_pool);
+  return 0;
+}

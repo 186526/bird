@@ -58,6 +58,13 @@ For a source-tree run, use the absolute plugin and cache paths in INSTALL.
 See doc/filter-compiler.md for the plugin contract and test commands.
 Route flap damping is disabled on each channel until explicitly configured.
 
+Route processing experiments
+============================
+
+The default attribute index keeps its 32768-bucket ceiling. RTA_INDEX_DYNAMIC
+allows the chains to grow within a 16 MiB index budget, including rebuilds.
+Run bash test/rta_index.sh to check the index.
+
 Grouped BGP refresh experiment
 ==============================
 
