@@ -117,6 +117,31 @@ class Frozen:
 
 
 class DecodingTest(unittest.TestCase):
+    def test_padded_prefixes(self):
+        cases = [(4, "0.0.0.0/0"), (4, "11.0.0.0/18"), (4, "15.0.0.0/18"),
+                 (4, "192.0.128.0/18"), (4, "203.0.112.0/23"), (6, "::/0"),
+                 (6, "2001:db8::/29"), (6, "2001:db8:f000::/36"),
+                 (6, "2001:db8:abc0::/44")]
+        for version, network in cases:
+            with self.subTest(network=network):
+                family = differential.IPV4 if version == 4 else differential.IPV6
+                length, *prefix = BGP.nlri(network)
+                if length % 8:
+                    prefix[-1] |= (1 << (8 - length % 8)) - 1
+                self.assertEqual(differential.prefix_text(family, bytes(prefix), length), network)
+
+    def test_mp_add_path_padding(self):
+        family = BGP.Family(True)
+        prefix = "2001:db8:abc0::/44"
+        paths = b"".join(struct.pack("!I", path) + BGP.nlri(prefix) for path in (42, 7))
+        wire = family.announce(b"", family.next_hop(1), paths) + family.withdraw(paths)
+        messages, tail = differential.messages(wire, True, differential.IPV6, "MP")
+        self.assertEqual(tail, 0)
+        events = differential.path_events(messages)
+        self.assertEqual(set(events), {(42, "2/1 " + prefix), (7, "2/1 " + prefix)})
+        for changes in events.values():
+            self.assertEqual([item[0] for item in changes], ["announce", "withdraw"])
+
     def test_ipv4_announce_and_withdraw(self):
         nlri = BGP.nlri("10.1.0.0/16")
         found = decode(ipv4_update(nlri, nlri), "ip4")

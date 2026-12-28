@@ -212,12 +212,12 @@ def prefix_text(family, data, pxlen):
     width = 32 if family == IPV4 else 128
     check(pxlen <= width, f"prefix length {pxlen} for AFI {family[0]}")
     check(len(data) == (pxlen + 7) // 8, f"prefix of {pxlen} bits has {len(data)} octets")
-    number = (int.from_bytes(data, "big") & ((1 << pxlen) - 1)) << (width - pxlen)
-    try:
-        address = ipaddress.ip_address(number)
-    except ValueError:
-        check(False, f"prefix of {pxlen} bits is not an address")
-    return f"{address}/{pxlen}"
+    # The wire representation pads the low bits of the final octet.
+    padding = len(data) * 8 - pxlen
+    number = (int.from_bytes(data, "big") >> padding) << (width - pxlen)
+    address = ipaddress.IPv4Address if family == IPV4 else ipaddress.IPv6Address
+    return f"{address(number)}/{pxlen}"
+
 
 
 def nlri(family, data, add_path, where):

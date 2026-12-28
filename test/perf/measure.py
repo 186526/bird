@@ -258,6 +258,30 @@ def control_session(timeout):
     return session
 
 
+def checked_sessions_cli(original, bird3, options):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--sessions", type=int, default=300)
+    expected = parser.parse_known_args(options)[0].sessions
+
+    def checked(node, command):
+        if node.name != "server" or command not in ("enable own", "disable own", "reload out all"):
+            return original(node, command)
+        reload = command == "reload out all"
+        if reload and bird3:
+            command = "reload filters out all"
+        reply = original(node, command)
+        if not reply or any(code >= 8000 for code, _ in reply):
+            raise RuntimeError(f"{command} failed: {reply[:3]}")
+        if reload:
+            protocols = {line.partition(":")[0] for code, line in reply if code == 15}
+            missing = {f"c{index}" for index in range(expected)} - protocols
+            if missing:
+                raise RuntimeError(f"{command} missed {len(missing)} sessions")
+        return reply
+
+    return checked
+
+
 def worker():
     """Import a load file, replace its meters and entry, then call its main."""
     p = argparse.ArgumentParser()
@@ -283,6 +307,9 @@ def worker():
         netlab.Node.session = control_session(args.cli_timeout)
     options = args.options[1:] if args.options[:1] == ["--"] else args.options
     dut = bins[args.impl]
+    if args.file == "bgp_sessions":
+        import netlab
+        netlab.Node.cli = checked_sessions_cli(netlab.Node.cli, args.impl == "bird3", options)
     # Always keep the original daemon on the other side of a session.
     if load.family == "phases":
         options = ["--new", dut, *options]
