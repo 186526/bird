@@ -3243,13 +3243,16 @@ rt_flush_feed(struct channel *channel, struct reload_batch *batch)
   batch->count = 0;
 }
 
+#ifndef RT_FEED_PREFETCH
+#define RT_FEED_PREFETCH 8
+#endif
+
 /* Only prefetch during this call. Notifications can change the table. */
 static uint
-rt_feed_prefetch(struct fib *fib, net *first)
+rt_feed_prefetch(struct fib *fib, net *first, uint start)
 {
-  rte *routes[8];
+  rte *routes[RT_FEED_PREFETCH];
   uint count = 0;
-  uint start = net_hash(first->n.addr) >> fib->hash_shift;
   uint end = MIN(start + ARRAY_SIZE(routes), fib->hash_size);
 
   for (uint pos = start + 1; pos < end; pos++)
@@ -3315,7 +3318,9 @@ rt_feed_channel(struct channel *c)
 	}
 
       if (!warm && (c->table->fib.entries >= 4096) && (c->ra_mode == RA_OPTIMAL))
-        warm = rt_feed_prefetch(&c->table->fib, n);
+        /* FIB_ITERATE_START advances hpos_ locally. fit->hash stays at
+         * the first slot of this step until the iterator is saved again. */
+        warm = rt_feed_prefetch(&c->table->fib, n, hpos_);
       if (warm)
         warm--;
 
