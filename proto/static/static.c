@@ -625,7 +625,7 @@ static_start(struct proto *P)
     static_add_rte(p, r);
 #if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
   if (kernel)
-    krt_static_end(kernel);
+    krt_batch_end(kernel);
 #endif
 
   return PS_UP;

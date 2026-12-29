@@ -112,7 +112,9 @@ contain direct, static, BGP and OSPF channels. Tables with recursive
 dependencies, subscribers or relaying channels use synchronous writes.
 Each request is matched to its acknowledgement before its sync bit is set.
 Missing acknowledgements disable batching and trigger another scan.
-Replacements and withdrawals drain pending installs first.
+During pruning, eligible shared tables can batch pure withdrawals.
+Replacements, operation changes and the end of each prune slice drain
+pending requests. Delete replies never modify a recycled route ID.
 Run python3 -B test/kernel_batch.py --bird ./bird
 in an isolated network namespace with the sibling BIRD2-Rust checkout.
 

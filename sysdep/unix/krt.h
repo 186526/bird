@@ -78,14 +78,15 @@ struct krt_proto {
   byte initialized;		/* First scan has been finished */
   byte reload;			/* Next scan is doing reload */
 #if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
-  byte static_feed;
-  struct nl_install_batch *static_batch;
+  byte static_feed, prune_feed;
+  struct nl_install_batch *route_batch;
 #endif
 };
 
 #if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
 struct krt_proto *krt_static_begin(struct channel *source, uint networks);
-void krt_static_end(struct krt_proto *kernel);
+struct krt_proto *krt_prune_begin(struct rtable *table);
+void krt_batch_end(struct krt_proto *kernel);
 #endif
 
 extern pool *krt_pool;

@@ -1557,6 +1557,7 @@ STATIC_ASSERT(BIRD_NETLINK_BATCH == 16 || BIRD_NETLINK_BATCH == 32 || BIRD_NETLI
  * A separate socket confines a lost ACK to this walk. */
 struct nl_install_batch {
   int fd;
+  bool deleting;
   uint limit, count, used;
   u32 seq;
   u32 ids[BIRD_NETLINK_BATCH];
@@ -1566,7 +1567,7 @@ struct nl_install_batch {
 static bool nl_batch_disabled;
 
 static struct nl_install_batch *
-nl_batch_open(void)
+nl_batch_open(bool deleting)
 {
   int fd = socket(PF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
   if (fd < 0)
@@ -1587,6 +1588,7 @@ nl_batch_open(void)
 
   struct nl_install_batch *batch = mb_alloc(krt_pool, sizeof(*batch));
   batch->fd = fd;
+  batch->deleting = deleting;
   batch->limit = MIN(BIRD_NETLINK_BATCH, size / 4096);
   batch->count = batch->used = batch->seq = 0;
   return batch;
@@ -1596,6 +1598,7 @@ struct nl_ack_state {
   u64 seen, success;
   uint remaining;
   u32 first;
+  bool deleting;
 };
 
 static bool
@@ -1622,7 +1625,7 @@ nl_batch_ack(struct nl_ack_state *state, const struct mmsghdr *message, uint cou
       return false;
     state->seen |= bit;
     state->remaining--;
-    if (!nl_error(reply, 0))
+    if (!nl_error(reply, state->deleting))
       state->success |= bit;
   }
   return !available;
@@ -1669,17 +1672,20 @@ nl_batch_flush(struct krt_proto *proto, struct nl_install_batch *batch)
     return;
 
   struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
-  struct nl_ack_state state = { .remaining = batch->count, .first = batch->seq - batch->count + 1 };
+  struct nl_ack_state state = { .remaining = batch->count, .first = batch->seq - batch->count + 1,
+                                .deleting = batch->deleting };
   ssize_t sent = sendto(batch->fd, batch->data, batch->used, 0, (struct sockaddr *) &kernel, sizeof(kernel));
   if ((sent != batch->used) || !nl_batch_collect(batch, &state))
   {
     /* Do not replay uncertain adds. The next scan reconciles them, using
      * single requests to avoid repeatedly scheduling a failed batch. */
-    log(L_WARN "KRT: Incomplete installation batch for %s, disabling batching and rescanning", proto->p.name);
+    log(L_WARN "KRT: Incomplete route batch for %s, disabling batching and rescanning", proto->p.name);
     nl_batch_disabled = true;
   }
-  for (uint index = 0; index < batch->count; index++)
-    nl_route_sync(proto, batch->ids[index], (state.success >> index) & 1);
+  /* A withdrawn route's ID may already belong to another route. */
+  if (!batch->deleting)
+    for (uint index = 0; index < batch->count; index++)
+      nl_route_sync(proto, batch->ids[index], (state.success >> index) & 1);
   batch->used = batch->count = 0;
 }
 
@@ -1865,16 +1871,17 @@ done:
 
 #ifdef BIRD_NETLINK_BATCH
 void
-krt_nl_install(struct krt_proto *proto, struct nl_install_batch **slot, rte *route)
+krt_nl_submit(struct krt_proto *proto, struct nl_install_batch **slot, rte *route, bool deleting)
 {
   if (!*slot && !nl_batch_disabled)
   {
-    *slot = nl_batch_open();
+    *slot = nl_batch_open(deleting);
     if (!*slot)
       nl_batch_disabled = true;
   }
-  int result = nl_send_route(proto, route, NL_OP_ADD, *slot);
-  if (result <= 0)
+  ASSERT(!*slot || (*slot)->deleting == deleting);
+  int result = nl_send_route(proto, route, deleting ? NL_OP_DELETE : NL_OP_ADD, *slot);
+  if (!deleting && (result <= 0))
     nl_route_sync(proto, route->id, !result);
 }
 

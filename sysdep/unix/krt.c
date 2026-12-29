@@ -779,7 +779,7 @@ krt_init_scan(struct krt_proto *p)
 
 #if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
 struct nl_install_batch;
-void krt_nl_install(struct krt_proto *, struct nl_install_batch **, rte *);
+void krt_nl_submit(struct krt_proto *, struct nl_install_batch **, rte *, bool);
 bool krt_nl_finish(struct krt_proto *, struct nl_install_batch *);
 static void krt_scan_timer_kick(struct krt_proto *);
 #endif
@@ -803,7 +803,7 @@ krt_install_missing(struct krt_proto *p, struct rtable *table)
 	krt_trace_in(p, new, "installing");
 #if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
 	if (p->initialized && rt_is_ip(table))
-	  krt_nl_install(p, &batch, new);
+	  krt_nl_submit(p, &batch, new, false);
 	else
 #endif
 	  krt_replace_rte(p, n, new, NULL);
@@ -1068,7 +1068,7 @@ krt_batch_target(rtable *table)
       return NULL;
     kernel = (struct krt_proto *) target->proto;
   }
-  if (!kernel || !kernel->initialized || kernel->static_feed)
+  if (!kernel || !kernel->initialized || kernel->static_feed || kernel->prune_feed)
     return NULL;
   return kernel;
 }
@@ -1085,13 +1085,28 @@ krt_static_begin(struct channel *source, uint networks)
   return kernel;
 }
 
+struct krt_proto *
+krt_prune_begin(rtable *table)
+{
+  if (table->fib.entries < BIRD_NETLINK_BATCH || !table->config || !table->config->krt_attached)
+    return NULL;
+  struct krt_proto *kernel = krt_batch_target(table);
+  if (kernel && kernel->p.proto_state == PS_UP)
+  {
+    kernel->prune_feed = 1;
+    return kernel;
+  }
+  return NULL;
+}
+
 void
-krt_static_end(struct krt_proto *kernel)
+krt_batch_end(struct krt_proto *kernel)
 {
   kernel->static_feed = 0;
-  if (!krt_nl_finish(kernel, kernel->static_batch))
+  kernel->prune_feed = 0;
+  if (!krt_nl_finish(kernel, kernel->route_batch))
     krt_scan_timer_kick(kernel);
-  kernel->static_batch = NULL;
+  kernel->route_batch = NULL;
 }
 #endif
 
@@ -1117,15 +1132,15 @@ krt_rt_notify(struct proto *P, struct channel *ch UNUSED, net *net,
 #endif
 
 #if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
-  if (p->static_feed)
+  if (p->static_feed || p->prune_feed)
   {
-    if (new && !old)
+    if ((p->static_feed && new && !old) || (p->prune_feed && old && !new))
     {
-      krt_nl_install(p, &p->static_batch, new);
+      krt_nl_submit(p, &p->route_batch, new ?: old, p->prune_feed);
       return;
     }
-    /* Replacements and withdrawals need the preceding add acknowledged. */
-    krt_static_end(p);
+    /* A change of operation needs the preceding requests acknowledged. */
+    krt_batch_end(p);
   }
 #endif
   if (p->initialized)		/* Before first scan we don't touch the routes */

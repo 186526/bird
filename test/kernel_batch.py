@@ -84,6 +84,15 @@ def validate(node, family, shared=False):
     check_scan(node, option, expected, set())
     node.cli("disable models")
     node.lab.wait(lambda: installed(node, option) == retained, 5, "withdrawal after repair")
+    if shared:
+        node.cli("enable models")
+        node.lab.wait(lambda: installed(node, option) == expected, 5, "second installation")
+        node.ip(option, "route", "del", "blackhole", prefixes[9], "proto", "bird")
+        node.cli("disable models")
+        node.lab.wait(lambda: installed(node, option) == retained, 5, "partly missing withdrawal")
+        node.cli("enable models")
+        node.lab.wait(lambda: installed(node, option) == expected, 5, "route ID reuse")
+        check_scan(node, option, expected, set())
     node.stop()
 
 

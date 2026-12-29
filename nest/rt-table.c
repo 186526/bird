@@ -115,6 +115,9 @@
 #include "lib/hash.h"
 #include "lib/alloca.h"
 #include "lib/flowspec.h"
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+#include "sysdep/unix/krt.h"
+#endif
 
 #ifdef CONFIG_BGP
 #include "proto/bgp/bgp.h"
@@ -2642,13 +2645,14 @@ rt_prune_table(rtable *tab)
     }
   }
 
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+  struct krt_proto *kernel = krt_prune_begin(tab);
+#endif
+  bool finished = false;
   if (tab->order && !tab->order->limited)
   {
     if (!rt_order_prune(tab, limit))
-    {
-      ev_schedule(tab->rt_event);
-      return;
-    }
+      goto drain;
     goto complete;
   }
 
@@ -2666,8 +2670,7 @@ again:
       if (!rt_prune_network(tab, n, &limit))
       {
         FIB_ITERATE_PUT(fit);
-        ev_schedule(tab->rt_event);
-        return;
+        goto drain;
       }
 
       if (!n->routes)
@@ -2698,10 +2701,7 @@ cleanup:
     for (; order->prune < order->prune_end; order->prune++)
     {
       if (limit-- <= 0)
-      {
-        ev_schedule(tab->rt_event);
-        return;
-      }
+        goto drain;
       net *network = *rt_order_slot(order, order->prune);
       if (network && !network->routes)
       {
@@ -2713,6 +2713,17 @@ cleanup:
   }
 
 complete:
+  finished = true;
+drain:
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+  if (kernel)
+    krt_batch_end(kernel);
+#endif
+  if (!finished)
+  {
+    ev_schedule(tab->rt_event);
+    return;
+  }
 #ifdef DEBUGGING
   fib_check(&tab->fib);
 #endif
