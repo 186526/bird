@@ -2238,6 +2238,27 @@ bgp_rt_notify_nbr(struct bgp_proto *p, net *n, rte *new, rte *old)
     return bgp_remove_nbr(p, nbr);
 }
 
+/* Ordinary communities need no session-dependent checks. */
+static inline int
+bgp_blocked_community(struct bgp_proto *peer, const adata *list)
+{
+  const u32 *values = int_set_get_data(list);
+  uint count = int_set_get_size(list);
+  for (uint pos = 0; pos < count; pos++)
+  {
+    u32 value = values[pos];
+    if ((value >> 16) != 0xffff)
+      continue;
+
+    if ((value == BGP_COMM_NO_ADVERTISE) ||
+        ((value == BGP_COMM_NO_EXPORT_SUBCONFED) && !peer->is_internal) ||
+        ((value == BGP_COMM_NO_EXPORT) && !peer->is_interior) ||
+        ((value == BGP_COMM_LLGR_STALE) && !peer->conn->remote_caps->llgr_aware))
+      return 1;
+  }
+  return 0;
+}
+
 int
 bgp_preexport(struct channel *C, rte *e)
 {
@@ -2283,26 +2304,9 @@ bgp_preexport(struct channel *C, rte *e)
   /* Handle well-known communities, RFC 1997 */
   struct eattr *a;
   if (p->cf->interpret_communities &&
-      (a = bgp_find_attr(e->attrs->eattrs, BA_COMMUNITY)))
-  {
-    const struct adata *d = a->u.ptr;
-
-    /* Do not export anywhere */
-    if (int_set_contains(d, BGP_COMM_NO_ADVERTISE))
-      return -1;
-
-    /* Do not export outside of AS (or member-AS) */
-    if (!p->is_internal && int_set_contains(d, BGP_COMM_NO_EXPORT_SUBCONFED))
-      return -1;
-
-    /* Do not export outside of AS (or confederation) */
-    if (!p->is_interior && int_set_contains(d, BGP_COMM_NO_EXPORT))
-      return -1;
-
-    /* Do not export LLGR_STALE routes to LLGR-ignorant peers */
-    if (!p->conn->remote_caps->llgr_aware && int_set_contains(d, BGP_COMM_LLGR_STALE))
-      return -1;
-  }
+      (a = bgp_find_attr(e->attrs->eattrs, BA_COMMUNITY)) &&
+      bgp_blocked_community(p, a->u.ptr))
+    return -1;
 
   /* Do not export routes marked with OTC to upstream, RFC 9234 */
   if (bgp_channel_is_role_applicable(c))

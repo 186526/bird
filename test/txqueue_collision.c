@@ -183,6 +183,35 @@ check_origin_lifetime(uint family)
   tmp_flush();
 }
 
+static void
+check_communities(void)
+{
+  struct bgp_caps remote = {};
+  struct bgp_conn conn = { .remote_caps = &remote };
+  struct bgp_proto peer = { .conn = &conn };
+  adata *list = lp_alloc_adata(tmp_linpool, 3 * sizeof(u32));
+  u32 *values = int_set_get_data(list);
+  values[0] = 0x12340001;
+  values[1] = 0xffffabcd;
+  values[2] = 0;
+  assert(!bgp_blocked_community(&peer, list));
+  values[2] = BGP_COMM_LLGR_STALE;
+  assert(bgp_blocked_community(&peer, list));
+  remote.llgr_aware = 1;
+  assert(!bgp_blocked_community(&peer, list));
+  values[2] = BGP_COMM_NO_EXPORT;
+  assert(bgp_blocked_community(&peer, list));
+  peer.is_interior = 1;
+  assert(!bgp_blocked_community(&peer, list));
+  values[2] = BGP_COMM_NO_EXPORT_SUBCONFED;
+  assert(bgp_blocked_community(&peer, list));
+  peer.is_internal = 1;
+  assert(!bgp_blocked_community(&peer, list));
+  values[2] = BGP_COMM_NO_ADVERTISE;
+  assert(bgp_blocked_community(&peer, list));
+  tmp_flush();
+}
+
 int main(void)
 {
   resource_init();
@@ -194,6 +223,7 @@ int main(void)
   check_interleaved_walk(NET_IP4);
   check_interleaved_walk(NET_IP6);
   check_equal_hash();
+  check_communities();
   check_origin_lifetime(NET_IP4);
   check_origin_lifetime(NET_IP6);
   puts("PASS origin lifetimes");
