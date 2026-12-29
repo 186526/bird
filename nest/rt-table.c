@@ -3370,21 +3370,69 @@ rt_flush_feed(struct channel *channel, struct reload_batch *batch)
 }
 
 
-/* Reordering is limited to independent unicast exports. Channels with an
- * export limit or policy still follow their ordinary FIB iterator. */
+/* A one-way Pipe into a leaf table has no return path into the source.
+ * In particular, a limit on the other channel would make order observable. */
 static int
-rt_order_feed(struct channel *channel, uint budget)
+rt_order_pipe(struct channel *source)
+{
+  if (source->proto->proto->class != PROTOCOL_PIPE || source->ra_mode != RA_ANY ||
+      source->damping || source->proto->debug || source->refeeding)
+    return 0;
+
+  struct channel *peer;
+  WALK_LIST(peer, source->proto->channels)
+  {
+    if (peer == source)
+      continue;
+    rtable *target = peer->table;
+    return peer->out_filter == FILTER_REJECT && !peer->in_limit.action &&
+      !peer->rx_limit.action && !peer->damping && !target->hostcache &&
+      HEAD(target->channels) == &peer->table_node && TAIL(target->channels) == &peer->table_node &&
+      EMPTY_LIST(target->subscribers) && EMPTY_LIST(target->flowspec_links);
+  }
+  return 0;
+}
+
+/* Keep the ordinary RA_ANY ordering, including the whole last prefix of
+ * a step. Never fetch the next candidate before the notification. */
+static int
+rt_feed_paths(struct channel *channel, net *network)
+{
+  int sent = 0;
+  for (rte *route = network->routes; route; route = route->next)
+  {
+    if (channel->export_state != ES_FEEDING)
+      break;
+    if (!rte_is_valid(route))
+      continue;
+    do_feed_channel(channel, network, route, 0);
+    sent++;
+  }
+  return sent;
+}
+
+static int
+rt_order_feed(struct channel *channel, int budget)
 {
   struct rt_order *order = channel->table->order;
   channel->feed_active = 1;
   while (channel->feed_slot && channel->feed_slot <= MIN(channel->feed_end, order->end) &&
          channel->export_state == ES_FEEDING)
   {
-    if (!budget--)
+    if (budget <= 0)
       return 0;
     net *network = rt_order_read(order, channel->feed_slot - 1, 0);
     channel->feed_slot++;
-    if (network && rte_is_valid(network->routes))
+    budget--;
+    if (!network)
+      continue;
+    if (channel->ra_mode == RA_ANY)
+    {
+      int sent = rt_feed_paths(channel, network);
+      if (sent)
+        budget -= sent - 1;
+    }
+    else if (rte_is_valid(network->routes))
       do_feed_channel(channel, network, network->routes, 0);
   }
   channel->feed_slot = 0;
@@ -3412,8 +3460,9 @@ rt_feed_channel(struct channel *c)
   ASSERT(c->export_state == ES_FEEDING);
 
   if (!c->feed_active && c->table->order && c->table->fib.entries >= 4096 &&
-      c->proto->proto->class == PROTOCOL_BGP && c->ra_mode == RA_OPTIMAL &&
-      !c->out_limit.action && !c->out_table && c->out_filter == FILTER_ACCEPT)
+      !c->out_limit.action && !c->out_table &&
+      ((c->proto->proto->class == PROTOCOL_BGP && c->ra_mode == RA_OPTIMAL &&
+        c->out_filter == FILTER_ACCEPT) || rt_order_pipe(c)))
   {
     c->feed_end = c->table->order->end;
     c->feed_slot = 1;
@@ -3469,18 +3518,11 @@ rt_feed_channel(struct channel *c)
 	  }
 
       if (c->ra_mode == RA_ANY)
-	for(e = n->routes; e; e = e->next)
-	  {
-	    /* In the meantime, the protocol may fell down */
-	    if (c->export_state != ES_FEEDING)
-	      goto done;
-
-	    if (!rte_is_valid(e))
-	      continue;
-
-	    do_feed_channel(c, n, e, 0);
-	    max_feed--;
-	  }
+      {
+        max_feed -= rt_feed_paths(c, n);
+        if (c->export_state != ES_FEEDING)
+          goto done;
+      }
     }
   FIB_ITERATE_END;
 
