@@ -34,8 +34,7 @@ struct l3vpn_proto {
   vpn_rd rd;
   const struct f_tree *import_target;
   const struct f_tree *export_target;
-  u32 *export_target_data;
-  uint export_target_length;
+  struct adata *export_targets;
   uint import_target_one;
 };
 

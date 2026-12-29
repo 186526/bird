@@ -99,13 +99,17 @@ l3vpn_import_targets(struct l3vpn_proto *p, const struct adata *list)
     eclist_match_set(list, p->import_target);
 }
 
-static struct adata *
+static const struct adata *
 l3vpn_export_targets(struct l3vpn_proto *p, const struct adata *src)
 {
+  const adata *targets = p->export_targets;
+  if (!src->length)
+    return targets;
+
   u32 *s = int_set_get_data(src);
   int len = int_set_get_size(src);
 
-  struct adata *dst = lp_alloc(tmp_linpool, sizeof(struct adata) + (len + p->export_target_length) * sizeof(u32));
+  struct adata *dst = lp_alloc_adata(tmp_linpool, src->length + targets->length);
   u32 *d = int_set_get_data(dst);
   int end = 0;
 
@@ -121,11 +125,8 @@ l3vpn_export_targets(struct l3vpn_proto *p, const struct adata *src)
   }
 
   /* Add new route targets */
-  memcpy(d + end, p->export_target_data, p->export_target_length * sizeof(u32));
-  end += p->export_target_length;
-
-  /* Set length */
-  dst->length = end * sizeof(u32);
+  memcpy(d + end, targets->data, targets->length);
+  dst->length = end * sizeof(u32) + targets->length;
 
   return dst;
 }
@@ -138,24 +139,89 @@ l3vpn_prepare_import_targets(struct l3vpn_proto *p)
 }
 
 static void
-l3vpn_add_ec(const struct f_tree *t, void *P)
+l3vpn_add_ec(const struct f_tree *t, void *data)
 {
-  struct l3vpn_proto *p = P;
-  ec_put(p->export_target_data, p->export_target_length, t->from.val.ec);
-  p->export_target_length += 2;
+  adata *targets = data;
+  ec_put(int_set_get_data(targets), int_set_get_size(targets), t->from.val.ec);
+  targets->length += ECOMM_LENGTH;
 }
 
 static void
 l3vpn_prepare_export_targets(struct l3vpn_proto *p)
 {
-  if (p->export_target_data)
-    mb_free(p->export_target_data);
+  if (p->export_targets)
+    mb_free(p->export_targets);
 
-  uint len = 2 * tree_node_count(p->export_target);
-  p->export_target_data = mb_alloc(p->p.pool, len * sizeof(u32));
-  p->export_target_length = 0;
-  tree_walk(p->export_target, l3vpn_add_ec, p);
-  ASSERT(p->export_target_length == len);
+  uint bytes = ECOMM_LENGTH * tree_node_count(p->export_target);
+  p->export_targets = mb_alloc(p->p.pool, sizeof(adata) + bytes);
+  p->export_targets->length = 0;
+  tree_walk(p->export_target, l3vpn_add_ec, p->export_targets);
+  ASSERT(p->export_targets->length == bytes);
+}
+
+/* The destination consumes the list synchronously. Remove hop-specific
+ * attributes in one pass when the source list has already been normalized.
+ * An unmerged filter override may hide older values and needs undef masks. */
+struct l3vpn_attrs {
+  ea_list list;
+  eattr items[12];
+};
+
+static ea_list *
+l3vpn_strip_attrs(ea_list *source, struct l3vpn_attrs *storage, bool damping)
+{
+  if (!source)
+    return NULL;
+
+  /* Damping fingerprints include shadowed values in their original order. */
+  if (!damping && !source->next && (source->flags & EALF_CACHED) &&
+      (source->count <= ARRAY_SIZE(storage->items)))
+  {
+    storage->list = (ea_list) { .flags = EALF_SORTED };
+    for (uint pos = 0; pos < source->count; pos++)
+    {
+      const eattr *item = &source->attrs[pos];
+      if ((item->id != EA_MPLS_LABEL) && (item->id != EA_MPLS_POLICY) &&
+          (item->id != EA_BGP_NEXT_HOP) && (item->id != EA_BGP_MPLS_LABEL_STACK))
+        storage->items[storage->list.count++] = *item;
+    }
+    return storage->list.count ? &storage->list : NULL;
+  }
+
+  ea_unset_attr(&source, tmp_linpool, 0, EA_MPLS_LABEL);
+  ea_unset_attr(&source, tmp_linpool, 0, EA_MPLS_POLICY);
+  ea_unset_attr(&source, tmp_linpool, 0, EA_BGP_NEXT_HOP);
+  ea_unset_attr(&source, tmp_linpool, 0, EA_BGP_MPLS_LABEL_STACK);
+  return source;
+}
+
+static void
+l3vpn_export_attrs(struct l3vpn_proto *p, ea_list *source, struct l3vpn_attrs *storage, bool damping)
+{
+  struct mpls_channel *channel = (void *) p->p.mpls_channel;
+  const adata *targets = l3vpn_export_targets(p, ea_get_adata(source, EA_BGP_EXT_COMMUNITY));
+  const eattr communities = { .id = EA_BGP_EXT_COMMUNITY, .type = EAF_TYPE_EC_SET,
+                              .flags = BAF_OPTIONAL | BAF_TRANSITIVE, .u.ptr = targets };
+  const eattr policy = { .id = EA_MPLS_POLICY, .type = EAF_TYPE_INT, .u.data = channel->label_policy };
+  if (damping)
+  {
+    /* Keep the original order of non-undef entries for damping_attr_hash(). */
+    storage->list = (ea_list) { .next = l3vpn_strip_attrs(source, storage, true), .count = 2 };
+    storage->items[0] = communities;
+    storage->items[1] = policy;
+    return;
+  }
+  storage->list = (ea_list) { .flags = EALF_SORTED, .next = source };
+  eattr *item = storage->items;
+  if (source)
+    *item++ = (eattr) { .id = EA_MPLS_LABEL, .undef = 1 };
+  *item++ = policy;
+  if (source)
+    *item++ = (eattr) { .id = EA_BGP_NEXT_HOP, .undef = 1 };
+  *item++ = communities;
+  if (source)
+    *item++ = (eattr) { .id = EA_BGP_MPLS_LABEL_STACK, .undef = 1 };
+  storage->list.count = item - storage->items;
 }
 
 static void
@@ -205,33 +271,22 @@ l3vpn_rt_notify(struct proto *P, struct channel *c0, net *net, rte *new, rte *ol
 
   if (new)
   {
+    struct l3vpn_attrs storage;
     const rta *a0 = new->attrs;
     rta *a = alloca(RTA_MAX_SIZE);
     *a = (rta) {
       .source = RTS_L3VPN,
       .scope = SCOPE_UNIVERSE,
       .dest = a0->dest,
-      .pref = dst->preference,
-      .eattrs = a0->eattrs
+      .pref = dst->preference
     };
 
     nexthop_link(a, &a0->nh);
 
-    /* Do not keep original labels, we may assign new ones */
-    ea_unset_attr(&a->eattrs, tmp_linpool, 0, EA_MPLS_LABEL);
-    ea_unset_attr(&a->eattrs, tmp_linpool, 0, EA_MPLS_POLICY);
-
-    /* We are crossing VRF boundary, NEXT_HOP is no longer valid */
-    ea_unset_attr(&a->eattrs, tmp_linpool, 0, EA_BGP_NEXT_HOP);
-    ea_unset_attr(&a->eattrs, tmp_linpool, 0, EA_BGP_MPLS_LABEL_STACK);
-
     if (export)
     {
-      struct mpls_channel *mc = (void *) p->p.mpls_channel;
-      ea_set_attr_u32(&a->eattrs, tmp_linpool, EA_MPLS_POLICY, 0, EAF_TYPE_INT, mc->label_policy);
-
-      struct adata *ad = l3vpn_export_targets(p, ea_get_adata(a0->eattrs, EA_BGP_EXT_COMMUNITY));
-      ea_set_attr_ptr(&a->eattrs, tmp_linpool, EA_BGP_EXT_COMMUNITY, BAF_OPTIONAL | BAF_TRANSITIVE, EAF_TYPE_EC_SET, ad);
+      l3vpn_export_attrs(p, a0->eattrs, &storage, dst->damping);
+      a->eattrs = &storage.list;
 
       /* Replace MPLS-incompatible nexthop with lookup in VRF table */
       if (!mpls_valid_nexthop(a) && p->p.vrf)
@@ -241,9 +296,12 @@ l3vpn_rt_notify(struct proto *P, struct channel *c0, net *net, rte *new, rte *ol
       }
     }
 
-    /* Keep original IGP metric as a base for L3VPN metric */
-    if (!export)
+    else
+    {
+      a->eattrs = l3vpn_strip_attrs(a0->eattrs, &storage, dst->damping);
+      /* Keep original IGP metric as a base for L3VPN metric */
       a->igp_metric = a0->igp_metric;
+    }
 
     rte *e = rte_get_temp(a, src);
     rte_update2(dst, n, e, src);
@@ -386,7 +444,7 @@ l3vpn_start(struct proto *P)
   p->rd = cf->rd;
   p->import_target = cf->import_target;
   p->export_target = cf->export_target;
-  p->export_target_data = NULL;
+  p->export_targets = NULL;
 
   l3vpn_prepare_import_targets(p);
   l3vpn_prepare_export_targets(p);
