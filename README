@@ -207,6 +207,11 @@ shutdown release both translations.
 Run python3 -B test/vpn_fast.py in an isolated network namespace to
 check both address families, target changes and withdrawals.
 
+Each MPLS map can reuse the last clean aggregate transformation for
+identical cached, nonrecursive attributes. Every route still locks its
+label. Removing the label invalidates the cached transformation.
+Run python3 -B test/vpn_fast.py to check label release and reassignment.
+
 EVPN supplies capacity hints for MAC announcements in either direction.
 Use --routes 131074 with test/evpn_mac.py to exercise large bridge feeds.
 

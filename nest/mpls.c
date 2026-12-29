@@ -681,11 +681,39 @@ static void mpls_unlink_fec(struct mpls_fec_map *m, struct mpls_fec *fec);
 static void mpls_withdraw_fec(struct mpls_fec_map *m, struct mpls_fec *fec);
 static rta * mpls_get_key_rta(struct mpls_fec_map *m, const rta *src);
 
+/* The cached attributes own references, but the FEC does not gain a user.
+ * Its final route must still release the label immediately. */
+struct mpls_aggregate_cache {
+  struct mpls_fec *fec;
+  rta *input;
+  rta *output;
+};
+
+struct mpls_map_storage {
+  struct mpls_fec_map map;
+  struct mpls_aggregate_cache aggregate;
+};
+
+static inline struct mpls_aggregate_cache *
+mpls_aggregate_cache(struct mpls_fec_map *map)
+{
+  return &SKIP_BACK(struct mpls_map_storage, map, map)->aggregate;
+}
+
+static void
+mpls_forget_aggregate(struct mpls_aggregate_cache *cache)
+{
+  rta_free(cache->input);
+  rta_free(cache->output);
+  *cache = (struct mpls_aggregate_cache) {};
+}
+
 struct mpls_fec_map *
 mpls_fec_map_new(pool *pp, struct channel *C, uint rts)
 {
   struct pool *p = rp_new(pp, "MPLS FEC map");
-  struct mpls_fec_map *m = mb_allocz(p, sizeof(struct mpls_fec_map));
+  struct mpls_map_storage *storage = mb_allocz(p, sizeof(*storage));
+  struct mpls_fec_map *m = &storage->map;
   struct mpls_channel *c = (void *) C;
 
   m->pool = p;
@@ -769,6 +797,8 @@ mpls_fec_map_reconfigure(struct mpls_fec_map *m, struct channel *C)
 void
 mpls_fec_map_free(struct mpls_fec_map *m)
 {
+  mpls_forget_aggregate(mpls_aggregate_cache(m));
+
   /* Free stored rtas */
   if (m->rta_hash.data)
   {
@@ -965,6 +995,8 @@ mpls_unlink_fec(struct mpls_fec_map *m, struct mpls_fec *fec)
     break;
 
   case MPLS_POLICY_AGGREGATE:
+    if (mpls_aggregate_cache(m)->fec == fec)
+      mpls_forget_aggregate(mpls_aggregate_cache(m));
     rta_free(fec->rta);
     HASH_REMOVE2(m->rta_hash, RTA, m->pool, fec);
     break;
@@ -1136,6 +1168,16 @@ mpls_handle_rte(struct mpls_fec_map *m, const net_addr *n, rte *r, linpool *lp, 
 {
   ASSERT(!(r->flags & REF_COW));
 
+  struct mpls_aggregate_cache *cache = mpls_aggregate_cache(m);
+  if ((r->attrs == cache->input) && (cache->fec->state == MPLS_FEC_CLEAN))
+  {
+    mpls_lock_fec(m, cache->fec);
+    *locked_fec = cache->fec;
+    rta_free(r->attrs);
+    r->attrs = rta_clone(cache->output);
+    return 0;
+  }
+
   struct mpls_fec *fec = NULL;
 
   /* Select FEC for route */
@@ -1197,7 +1239,16 @@ mpls_handle_rte(struct mpls_fec_map *m, const net_addr *n, rte *r, linpool *lp, 
   *locked_fec = fec;
 
   /* Apply FEC label to route */
-  mpls_apply_fec(r, fec, lp);
+  if ((policy == MPLS_POLICY_AGGREGATE) && rta_is_cached(r->attrs) && !r->attrs->hostentry)
+  {
+    mpls_forget_aggregate(cache);
+    cache->input = rta_clone(r->attrs);
+    mpls_apply_fec(r, fec, lp);
+    cache->output = rta_clone(r->attrs);
+    cache->fec = fec;
+  }
+  else
+    mpls_apply_fec(r, fec, lp);
 
   /* Announce MPLS rule for new/updated FEC */
   if (fec->state != MPLS_FEC_CLEAN)

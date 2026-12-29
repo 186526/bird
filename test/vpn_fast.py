@@ -89,6 +89,10 @@ def exercise(home):
         for name, family in [("plain", 4), ("tagged", 6)]:
             query(f"disable {name}")
             expect(query, f"show route table blue{family} count", r"\b0 of 0 routes")
+        expect(query, "show route table labeltab count", r"\b0 of 0 routes")
+        query("enable plain")
+        expect(query, "show route table labeltab count", r"\b3 of 3 routes")
+        verify_labels(query)
     finally:
         stop(process)
 
