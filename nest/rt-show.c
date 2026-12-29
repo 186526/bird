@@ -11,6 +11,10 @@
 
 #include "nest/bird.h"
 #include "nest/route.h"
+/* A CLI scan can warm more routes at once than a notification walk. */
+#ifndef RT_FEED_PREFETCH
+#define RT_FEED_PREFETCH 32
+#endif
 #include "nest/rt-prefetch.h"
 #include "nest/protocol.h"
 #include "nest/cli.h"
@@ -21,6 +25,29 @@
 #include "filter/compiler.h"
 #include "filter/data.h"
 #include "sysdep/unix/krt.h"
+
+struct rt_show_output {
+  struct rt_show_data *query;
+  btime lastmod;
+  char time[TM_DATETIME_BUFFER_SIZE];
+  const char *dest, *proto, *marker;
+  char info[256];
+  const byte *suffix;
+  uint suffix_length;
+};
+
+static const char *
+rt_show_time(struct cli *client, btime lastmod)
+{
+  struct rt_show_output *output = client->rover;
+  if (!output->time[0] || (output->lastmod != lastmod))
+  {
+    tm_format_time(output->time, client->tf ?: &config->tf_route, lastmod);
+    output->lastmod = lastmod;
+    output->suffix = NULL;
+  }
+  return output->time;
+}
 
 static void
 rt_show_table(struct cli *c, struct rt_show_data *d)
@@ -41,17 +68,61 @@ rt_show_get_kernel(struct rt_show_data *d)
   return krt ? (struct krt_proto *) krt->proto : NULL;
 }
 
+struct rt_show_header {
+  const char *prefix, *dest, *proto, *time, *from, *marker, *info;
+};
+
+static inline void
+rt_show_header(struct cli *client, const struct rt_show_header *line)
+{
+  struct rt_show_output *output = client->rover;
+  struct cli_out *out = client->tx_write;
+  /* The CLI owns all output blocks until the continuation returns. Reuse
+   * only complete continuation lines without a varying source address. */
+  byte *start = (out && (client->last_reply == 1007) && !line->from[0]) ? out->wpos : NULL;
+  size_t prefix = start ? strlen(line->prefix) : 0;
+  size_t width = MAX(20, prefix);
+
+  if (start && output->suffix && (output->dest == line->dest) &&
+      (output->proto == line->proto) && (output->marker == line->marker) &&
+      !strcmp(output->info, line->info))
+  {
+    size_t size = 1 + width + output->suffix_length;
+    if ((size < CLI_LINE_SIZE) && (size <= (size_t) (out->end - start)))
+    {
+      *start++ = ' ';
+      memcpy(start, line->prefix, prefix);
+      memset(start + prefix, ' ', width - prefix);
+      memcpy(start + width, output->suffix, output->suffix_length);
+      out->wpos += size;
+      return;
+    }
+  }
+
+  cli_printf(client, -1007, "%-20s %s [%s %s%s]%s%s", line->prefix, line->dest,
+             line->proto, line->time, line->from, line->marker, line->info);
+  if (start && (out == client->tx_write) && (client->last_reply == 1007))
+  {
+    output->dest = line->dest;
+    output->proto = line->proto;
+    output->marker = line->marker;
+    strcpy(output->info, line->info);
+    output->suffix = start + 1 + width;
+    output->suffix_length = out->wpos - output->suffix;
+  }
+}
+
 static void
 rt_show_rte(struct cli *c, byte *ia, rte *e, struct rt_show_data *d, int primary)
 {
   byte from[IPA_MAX_TEXT_LENGTH+8];
-  byte tm[TM_DATETIME_BUFFER_SIZE], info[256];
+  byte info[256];
   rta *a = e->attrs;
   int sync_error = d->kernel ? krt_get_sync_error(d->kernel, e) : 0;
   void (*get_route_info)(struct rte *, byte *buf);
   struct nexthop *nh;
 
-  tm_format_time(tm, (c->tf ?: &config->tf_route), e->lastmod);
+  const char *tm = rt_show_time(c, e->lastmod);
   if (ipa_nonzero(a->from) && !ipa_equal(a->from, a->nh.gw))
     bsprintf(from, " from %I", a->from);
   else
@@ -70,8 +141,11 @@ rt_show_rte(struct cli *c, byte *ia, rte *e, struct rt_show_data *d, int primary
   if (d->last_table != d->tab)
     rt_show_table(c, d);
 
-  cli_printf(c, -1007, "%-20s %s [%s %s%s]%s%s", ia, rta_dest_name(a->dest),
-	     e->src->proto->name, tm, from, primary ? (sync_error ? " !" : " *") : "", info);
+  rt_show_header(c, &(struct rt_show_header) {
+    .prefix = (char *) ia, .dest = rta_dest_name(a->dest),
+    .proto = e->src->proto->name, .time = tm, .from = (char *) from,
+    .marker = primary ? (sync_error ? " !" : " *") : "", .info = (char *) info,
+  });
 
   if (d->verbose)
     damping_show_route(c, e);
@@ -285,7 +359,8 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d, uint verdict)
 static void
 rt_show_cleanup(struct cli *c)
 {
-  struct rt_show_data *d = c->rover;
+  struct rt_show_output *output = c->rover;
+  struct rt_show_data *d = output->query;
   struct rt_show_data_rtable *tab;
   if (d->query_config) fc_destroy(d->query_config);
 
@@ -444,7 +519,11 @@ rt_show_count_step(struct cli *client, struct rt_show_data *show, struct fib *fi
 static void
 rt_show_cont(struct cli *c)
 {
-  struct rt_show_data *d = c->rover;
+  struct rt_show_output *output = c->rover;
+  /* The event loop holds both clocks fixed only until we yield. */
+  output->time[0] = 0;
+  output->suffix = NULL;
+  struct rt_show_data *d = output->query;
   struct rtable *tab = d->tab->table;
   d->examined = 0;
 #ifdef CONFIG_CLI_SCHEDULING
@@ -738,7 +817,9 @@ rt_show(struct rt_show_data *d)
     d->query_config->compiler_mode = config->compiler_mode;
     fc_commit(d->query_config);
   }
+  struct rt_show_output *output = cfg_allocz(sizeof(*output));
+  output->query = d;
   this_cli->cont = rt_show_cont;
   this_cli->cleanup = rt_show_cleanup;
-  this_cli->rover = d;
+  this_cli->rover = output;
 }
