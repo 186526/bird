@@ -228,6 +228,47 @@ net_route_ip6_sadr_fib(rtable *t, const net_addr_ip6_sadr *n0)
   return NULL;
 }
 
+/* Issue independent bucket loads before following any collision chain.
+ * Only a matching, selectable route ends the search. */
+static net *
+net_route_ip4(struct fib *fib, const net_addr_ip4 *query)
+{
+  enum { width = 4 };
+  net_addr_ip4 keys[width];
+  struct fib_node *heads[width];
+  u64 lengths = fib->prefix_lengths[0] | ((u64) fib->prefix_lengths[1] << 32);
+  lengths &= (2ULL << query->pxlen) - 1;
+
+  while (lengths)
+  {
+    uint count = 0;
+    do
+    {
+      uint length = 63 - __builtin_clzll(lengths);
+      lengths ^= 1ULL << length;
+      ip4_addr prefix = ip4_and(query->prefix, ip4_mkmask(length));
+      keys[count] = NET_ADDR_IP4(prefix, length);
+      uint bucket = px4_hash(prefix, length) >> fib->hash_shift;
+      heads[count] = fib->hash_table[bucket];
+      if (heads[count])
+        __builtin_prefetch(heads[count]);
+      count++;
+    }
+    while (lengths && (count < width));
+
+    for (uint pos = 0; pos < count; pos++)
+      for (struct fib_node *node = heads[pos]; node; node = node->next)
+        if (net_equal_ip4((const net_addr_ip4 *) node->addr, &keys[pos]))
+        {
+          net *network = fib_node_to_user(fib, node);
+          if (rte_is_valid(network->routes))
+            return network;
+          break;
+        }
+  }
+  return NULL;
+}
+
 net *
 net_route(rtable *tab, const net_addr *n)
 {
@@ -271,7 +312,7 @@ net_route(rtable *tab, const net_addr *n)
     }
   else
     switch (n->type) {
-      case NET_IP4:   FW(4, FVR_IP);
+      case NET_IP4:   return net_route_ip4(&tab->fib, &nu->ip4);
       case NET_VPN4:  FW(4, FVR_VPN);
       case NET_IP6:   FW(6, FVR_IP);
       case NET_VPN6:  FW(6, FVR_VPN);

@@ -118,6 +118,11 @@ Without a trie, IP and VPN longest-prefix searches skip lengths never
 inserted since the table was empty. Run obj/nest/rt-fib_test to check
 fallback through filtered routes and withdrawals.
 
+For IPv4 tables without a trie, route lookup reads up to four bucket
+heads at a time. It checks full keys in descending prefix length order
+and skips filtered or damped routes. Run obj/nest/rt-fib_test to cover
+all lengths from /32 through /0, including withdrawn candidates.
+
 On shrink the FIB joins adjacent hash chains in order. It derives the
 new lower bound from the first occupied bucket and its existing bound.
 The index keeps the same node addresses and suspended readers.

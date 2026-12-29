@@ -494,6 +494,36 @@ t_sparse_lengths(void)
 }
 
 static int
+t_ip4_lookup(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  rtable table = { .addr_type = NET_IP4 };
+  fib_init(&table.fib, &root_pool, NET_IP4, sizeof(net), OFFSETOF(net, n), 0, NULL);
+  net_addr_ip4 query = NET_ADDR_IP4(ip4_from_u32(0xc0000237), 32);
+  net *routes[33];
+  rte accepted = {}, damped = { .flags = REF_DAMPED };
+  for (uint length = 0; length <= 32; length++)
+  {
+    net_addr_ip4 prefix = query;
+    prefix.pxlen = length;
+    net_normalize_ip4(&prefix);
+    routes[length] = net_get(&table, (net_addr *) &prefix);
+    routes[length]->routes = length % 7 ? &damped : &accepted;
+    bt_assert(net_route(&table, (net_addr *) &prefix) == routes[length - length % 7]);
+  }
+  for (int length = 32; length >= 0; length--)
+  {
+    bt_assert(net_route(&table, (net_addr *) &query) == routes[length - length % 7]);
+    fib_delete(&table.fib, routes[length]);
+  }
+  bt_assert(!net_route(&table, (net_addr *) &query));
+  fib_free(&table.fib);
+  bt_bird_cleanup();
+  return 1;
+}
+
+static int
 t_fib_reserve(void)
 {
   bt_bird_init();
@@ -671,6 +701,7 @@ main(int argc, char *argv[])
   bt_test_suite(t_route_replace, "Reuse a replaced route across prefixes and sources");
   bt_test_suite(t_path_sources, "Preserve path order and replace colliding sources");
   bt_test_suite(t_sparse_lengths, "Sparse IP and VPN prefix lengths");
+  bt_test_suite(t_ip4_lookup, "IPv4 longest match across damped and withdrawn prefixes");
   bt_test_suite(t_fib_reserve, "Reserve capacity and retain existing nodes");
   bt_test_suite(t_fib_feed, "Bound feed growth and retain suspended readers");
 
