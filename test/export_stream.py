@@ -25,10 +25,16 @@ router id 192.0.2.1;
 protocol device {{}}
 {paths}
 protocol static source1 {{ ipv4; {routes} }}
+protocol static source6 {{
+  ipv6;
+  route ::/0 blackhole;
+  route 2001:db8:abcd:9000::/53 blackhole;
+  route 2001:db8::1234/128 blackhole;
+}}
 """
 
 
-def records(payload):
+def records(payload, rib_type=2):
     pos = 0
     sequence = 0
     result = Counter()
@@ -39,7 +45,7 @@ def records(payload):
         if not pos:
             check(subtype == 1, "missing peer index")
         else:
-            check(subtype == 2, f"unexpected subtype {subtype}")
+            check(subtype == rib_type, f"unexpected subtype {subtype}")
             number, plen = struct.unpack_from("!IB", payload, pos + 12)
             check(number == sequence, "RIB records reordered")
             sequence += 1
@@ -99,6 +105,11 @@ def exercise(build, directory):
         command(f'mrt dump table master4 to "{filtered}" where net.len = 24')
         check(records(filtered.read_bytes()) == {bytes([10, 0, 0]): 600}, "filtered dump")
         check(records(slow_reader(build, directory, command)) == routes, "short write lost data")
+        ipv6 = directory / "ipv6"
+        command(f'mrt dump table master6 to "{ipv6}"')
+        expected = {b"": 1, bytes.fromhex("20010db8abcd90"): 1,
+                    bytes.fromhex("20010db8000000000000000000001234"): 1}
+        check(records(ipv6.read_bytes(), 4) == expected, "IPv6 prefix encoding")
     finally:
         stop(proc)
 

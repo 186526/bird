@@ -220,6 +220,7 @@ struct mrt_stream {
   timer *retry;
   btime blocked_since, deadline;
   uint written, examined;
+  u32 timestamp;
   int error;
   net_addr_union prefix;
   u32 next_id;
@@ -570,37 +571,42 @@ mrt_peer_table_flush(struct mrt_table_dump_state *s)
  */
 
 static void
-mrt_rib_table_header(struct mrt_table_dump_state *s, net_addr *n)
+mrt_rib_table_header(struct mrt_table_dump_state *s, net_addr *n, u16 subtype)
 {
   buffer *b = &s->buf;
 
-  /* Sequence Number */
-  mrt_put_u32(b, s->seqnum);
+  /* Reserve the largest RIB header including an IPv6 prefix. */
+  mrt_buffer_need(b, MRT_HDR_LENGTH + 4 + 1 + sizeof(ip6_addr) + 2);
+  mrt_put_u32_(b, mrt_stream(s)->timestamp);
+  mrt_put_u16_(b, MRT_TABLE_DUMP_V2);
+  mrt_put_u16_(b, subtype);
+  mrt_put_u32_(b, 0);
+  mrt_put_u32_(b, s->seqnum);
 
   /* Network Prefix */
   if (s->ipv4)
   {
     ASSERT(n->type == NET_IP4);
-    ip4_addr a = ip4_hton(net4_prefix(n));
     uint len = net4_pxlen(n);
 
-    mrt_put_u8(b, len);
-    mrt_put_data(b, &a, BYTES(len));
+    mrt_put_u8_(b, len);
+    put_ip4(b->pos, net4_prefix(n));
+    b->pos += BYTES(len);
   }
   else
   {
     ASSERT(n->type == NET_IP6);
-    ip6_addr a = ip6_hton(net6_prefix(n));
     uint len = net6_pxlen(n);
 
-    mrt_put_u8(b, len);
-    mrt_put_data(b, &a, BYTES(len));
+    mrt_put_u8_(b, len);
+    put_ip6(b->pos, net6_prefix(n));
+    b->pos += BYTES(len);
   }
 
   /* Entry Count, will be fixed later */
   s->entry_count = 0;
   s->entry_count_offset = mrt_buffer_pos(b);
-  mrt_put_u16(b, 0);
+  mrt_put_u16_(b, 0);
 }
 
 #ifdef CONFIG_BGP
@@ -668,15 +674,16 @@ mrt_rib_table_entry(struct mrt_table_dump_state *s, rte *r)
 #endif
 
   /* Peer Index and Originated Time */
-  mrt_put_u16(b, peer);
-  mrt_put_u32(b, (r->lastmod + s->time_offset) TO_S);
+  mrt_buffer_need(b, 2 + 4 + 4 + 2);
+  mrt_put_u16_(b, peer);
+  mrt_put_u32_(b, (r->lastmod + s->time_offset) TO_S);
 
   /* Path Identifier */
   if (s->add_path)
-    mrt_put_u32(b, (u32) r->src->private_id);
+    mrt_put_u32_(b, (u32) r->src->private_id);
 
   /* Route Attributes */
-  mrt_put_u16(b, 0);
+  mrt_put_u16_(b, 0);
 
 #ifdef CONFIG_BGP
   mrt_rib_table_entry_bgp_attrs(s, r);
@@ -735,8 +742,7 @@ mrt_rib_table_dump(struct mrt_table_dump_state *dump, net *network, int add_path
     (!add_path ? MRT_RIB_IPV6_UNICAST : MRT_RIB_IPV6_UNICAST_ADDPATH);
 
   uint start = mrt_buffer_pos(&dump->buf);
-  mrt_begin_message(&dump->buf, MRT_TABLE_DUMP_V2, subtype);
-  mrt_rib_table_header(dump, network->n.addr);
+  mrt_rib_table_header(dump, network->n.addr, subtype);
   rte *route = network->routes;
   if (stream->resume)
   {
@@ -894,6 +900,8 @@ mrt_table_dump_step(struct mrt_table_dump_state *s)
     s->table_open = 1;
   }
 
+  /* current_real_time() is fixed for this event loop iteration. */
+  stream->timestamp = current_real_time() TO_S;
   mrt_scan(stream);
   mrt_flush_chunk(stream);
   return 0;
