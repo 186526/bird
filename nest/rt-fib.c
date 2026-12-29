@@ -180,6 +180,7 @@ fib_init(struct fib *f, pool *p, uint addr_type, uint node_size, uint node_offse
   f->entries = 0;
   f->entries_min = 0;
   f->init = init;
+  memset(f->prefix_lengths, 0, sizeof(f->prefix_lengths));
 }
 
 static void
@@ -388,6 +389,9 @@ fib_get(struct fib *f, const net_addr *a)
   net_copy(e->addr, a);
   e->next = *slot;
   *slot = e;
+  /* Keep a conservative set until the last node disappears. A stale bit
+   * only costs a probe, and deleting one of many peers cannot hide them. */
+  f->prefix_lengths[a->pxlen >> 5] |= 1u << (a->pxlen & 31);
 
   memset(b, 0, f->node_offset);
   if (f->init)
@@ -400,34 +404,6 @@ fib_get(struct fib *f, const net_addr *a)
   }
 
   return b;
-}
-
-static inline void *
-fib_route_ip4(struct fib *f, net_addr_ip4 *n)
-{
-  void *r;
-
-  while (!(r = fib_find(f, (net_addr *) n)) && (n->pxlen > 0))
-  {
-    n->pxlen--;
-    ip4_clrbit(&n->prefix, n->pxlen);
-  }
-
-  return r;
-}
-
-static inline void *
-fib_route_ip6(struct fib *f, net_addr_ip6 *n)
-{
-  void *r;
-
-  while (!(r = fib_find(f, (net_addr *) n)) && (n->pxlen > 0))
-  {
-    n->pxlen--;
-    ip6_clrbit(&n->prefix, n->pxlen);
-  }
-
-  return r;
 }
 
 /**
@@ -447,23 +423,25 @@ fib_route(struct fib *f, const net_addr *n)
   net_addr *n0 = alloca(n->length);
   net_copy(n0, n);
 
-  switch (n->type)
-  {
-  case NET_IP4:
-  case NET_VPN4:
-  case NET_ROA4:
-  case NET_FLOW4:
-    return fib_route_ip4(f, (net_addr_ip4 *) n0);
-
-  case NET_IP6:
-  case NET_VPN6:
-  case NET_ROA6:
-  case NET_FLOW6:
-    return fib_route_ip6(f, (net_addr_ip6 *) n0);
-
-  default:
+  int ipv4 = net_val_match(n->type, NB_IP4 | NB_VPN4 | NB_ROA4 | NB_FLOW4);
+  if (!ipv4 && !net_val_match(n->type, NB_IP6 | NB_VPN6 | NB_ROA6 | NB_FLOW6))
     return NULL;
+
+  int length = fib_prefix_length(f, n->pxlen);
+  while (length >= 0)
+  {
+    n0->pxlen = length;
+    if (ipv4)
+      net_normalize_ip4((net_addr_ip4 *) n0);
+    else
+      net_normalize_ip6((net_addr_ip6 *) n0);
+
+    void *match = fib_find(f, n0);
+    if (match || !length)
+      return match;
+    length = fib_prefix_length(f, length - 1);
   }
+  return NULL;
 }
 
 
@@ -544,6 +522,8 @@ fib_delete(struct fib *f, void *E)
 
 	  if (f->entries-- < f->entries_min)
 	    fib_rehash(f, -HASH_LO_STEP);
+	  if (!f->entries)
+	    memset(f->prefix_lengths, 0, sizeof(f->prefix_lengths));
 	  return;
 	}
       ee = &((*ee)->next);

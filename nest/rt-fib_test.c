@@ -342,6 +342,48 @@ t_fib_head_delete(void)
 }
 
 static int
+t_sparse_lengths(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  const uint families[] = { NET_IP4, NET_IP6, NET_VPN4, NET_VPN6 };
+  for (uint pos = 0; pos < ARRAY_SIZE(families); pos++)
+  {
+    rtable table = { .addr_type = families[pos] };
+    fib_init(&table.fib, &root_pool, table.addr_type, sizeof(net), OFFSETOF(net, n), 0, NULL);
+    net_addr_union key = {};
+    if (table.addr_type == NET_IP4)
+      net_fill_ip4(&key.n, ip4_from_u32(0), 32);
+    else if (table.addr_type == NET_IP6)
+      net_fill_ip6(&key.n, ip6_build(0, 0, 0, 0), 128);
+    else
+      fill_vpn_key(&key.n, table.addr_type, 0);
+
+    net_addr_union parent = key, fallback = key;
+    parent.n.pxlen /= 2;
+    fallback.n.pxlen = 0;
+    rte accepted = {}, filtered = { .flags = REF_FILTERED };
+    net *root = net_get(&table, &fallback.n);
+    net *middle = net_get(&table, &parent.n);
+    net *host = net_get(&table, &key.n);
+    root->routes = host->routes = &accepted;
+    middle->routes = &filtered;
+    bt_assert(net_route(&table, &key.n) == host);
+    bt_assert(net_route(&table, &parent.n) == root);
+    fib_delete(&table.fib, host);
+    bt_assert(fib_route(&table.fib, &key.n) == middle);
+    bt_assert(net_route(&table, &key.n) == root);
+    fib_delete(&table.fib, root);
+    bt_assert(!net_route(&table, &key.n));
+    fib_delete(&table.fib, middle);
+    bt_assert(fib_prefix_length(&table.fib, key.n.pxlen) == -1);
+    fib_free(&table.fib);
+  }
+  bt_bird_cleanup();
+  return 1;
+}
+
+static int
 t_fib_reserve(void)
 {
   bt_bird_init();
@@ -386,6 +428,7 @@ int
 main(int argc, char *argv[])
 {
   bt_init(argc, argv);
+  bt_test_suite(t_sparse_lengths, "Sparse IP and VPN prefix lengths");
   bt_test_suite(t_fib_reserve, "Reserve only empty tables");
 
   bt_test_suite(t_match_random_net, "Testing random prefix matching");

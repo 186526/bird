@@ -83,6 +83,10 @@ Replacements and withdrawals drain pending installs first.
 Run python3 -B test/kernel_batch.py --bird ./bird
 in an isolated network namespace with the sibling BIRD2-Rust checkout.
 
+Without a trie, IP and VPN longest-prefix searches skip lengths never
+inserted since the table was empty. Run obj/nest/rt-fib_test to check
+fallback through filtered routes and withdrawals.
+
 RT_FEED_PREFETCH=0 disables shared table-walk lookahead. With
 RT_PREFETCH_ROUTES_ONLY the walker skips attribute lookahead. The default
 walk prefetches routes and attributes. When the best route's channel is

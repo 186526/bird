@@ -11,6 +11,7 @@
 
 #include "lib/lists.h"
 #include "lib/bitmap.h"
+#include "lib/bitops.h"
 #include "lib/resource.h"
 #include "lib/net.h"
 
@@ -68,7 +69,23 @@ struct fib {
   uint entries;				/* Number of entries */
   uint entries_min, entries_max;	/* Entry count limits (else start rehashing) */
   fib_init_fn init;			/* Constructor */
+  u32 prefix_lengths[8];		/* One bit per possible u8 pxlen */
 };
+
+/* Return the longest candidate no longer than the query, including /0. */
+static inline int
+fib_prefix_length(const struct fib *table, u8 limit)
+{
+  uint word = limit >> 5;
+  u32 lengths = table->prefix_lengths[word] & (~0u >> (31 - (limit & 31)));
+  while (!lengths)
+  {
+    if (!word)
+      return -1;
+    lengths = table->prefix_lengths[--word];
+  }
+  return (int) (word * 32 + 31) - u32_clz(lengths);
+}
 
 static inline void * fib_node_to_user(struct fib *f, struct fib_node *e)
 { return e ? (void *) ((char *) e - f->node_offset) : NULL; }

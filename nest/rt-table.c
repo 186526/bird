@@ -241,8 +241,12 @@ net_route(rtable *tab, const net_addr *n)
 #define FW(ipv, what) do { \
   net_addr_union nuc; net_copy(&nuc.n, n); \
   while (1) { \
-    what(ipv, nuc.ip##ipv); if (!nuc.n.pxlen) return NULL; \
-    nuc.n.pxlen--; ip##ipv##_clrbit(&nuc.ip##ipv.prefix, nuc.ip##ipv.pxlen); \
+    int length = fib_prefix_length(&tab->fib, nuc.n.pxlen); \
+    if (length < 0) return NULL; \
+    nuc.n.pxlen = length; net_normalize_ip##ipv(&nuc.ip##ipv); \
+    what(ipv, nuc.ip##ipv); \
+    if (!length) return NULL; \
+    nuc.n.pxlen--; \
   } \
 } while(0); return NULL;
 
