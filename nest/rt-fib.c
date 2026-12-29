@@ -77,7 +77,8 @@
  * |         1M |     8M |  204.8k |     19.2M |       2M |    192  M |
  * |         2M |    16M |  409.6k |     38.4M |       4M |    384  M |
  * |         4M |    32M |  819.2k |     76.8M |       8M |    768  M |
- * |         8M |    64M |    1.6M |    153.6M | infinity |  infinity |
+ * |         8M |    64M |    1.6M |    153.6M |      16M |   1536  M |
+ * |        16M |   128M |    3.2M |    307.2M | infinity |  infinity |
  * +------------+--------+---------+-----------+----------+-----------+
  *
  * Table size	shows how many slots are in FIB table.
@@ -91,16 +92,16 @@
  * * the table size may be 1M or 2M if we at least happened to have more
  * * 256k is too small, 8M is too big
  *
- * When growing, rehash is done on demand so we do it on every power of 2.
- * When shrinking, rehash is done on delete which is done (in global tables)
- * in a scheduled event. Rehashing down 2 steps.
+ * Large tables grow by two orders per rebuild. Occupancy after growth
+ * is just over 1/2, well above the 1/5 shrink threshold. After shrinking
+ * two orders it is at most 4/5, below the growth threshold of 2.
  *
  */
 
 
 #define HASH_DEF_ORDER 10
 #define HASH_HI_MARK * 2
-#define HASH_HI_STEP 1
+#define HASH_HI_STEP 2
 #define HASH_HI_MAX 24
 #define HASH_LO_MARK / 5
 #define HASH_LO_STEP 2
@@ -112,7 +113,7 @@ fib_ht_alloc(struct fib *f)
 {
   f->hash_size = 1 << f->hash_order;
   f->hash_shift = 32 - f->hash_order;
-  if (f->hash_order > HASH_HI_MAX - HASH_HI_STEP)
+  if (f->hash_order >= HASH_HI_MAX)
     f->entries_max = ~0;
   else
     f->entries_max = f->hash_size HASH_HI_MARK;
@@ -185,6 +186,8 @@ fib_rehash(struct fib *f, int step)
 
   while (oldn--)
     {
+      if (oldn >= 16)
+        __builtin_prefetch(h[16]);
       x = *h++;
       while (e = x)
 	{
@@ -346,7 +349,10 @@ fib_get(struct fib *f, const net_addr *a)
     f->init(f, b);
 
   if (f->entries++ > f->entries_max)
-    fib_rehash(f, HASH_HI_STEP);
+  {
+    uint step = f->hash_order < 12 ? 1 : HASH_HI_STEP;
+    fib_rehash(f, MIN(step, HASH_HI_MAX - f->hash_order));
+  }
 
   return b;
 }

@@ -242,6 +242,64 @@ t_fib_equal_hash(void)
   return 1;
 }
 
+static void
+fill_vpn_key(net_addr *key, uint family, uint id)
+{
+  vpn_rd rd = rd_from_u64(65000);
+  switch (family)
+  {
+  case NET_VPN4: net_fill_vpn4(key, ip4_from_u32(id), 32, rd); break;
+  case NET_VPN6: net_fill_vpn6(key, ip6_build(0, 0, 0, id), 128, rd); break;
+  case NET_ETH: net_fill_eth(key, mac_from_u64(id), 1); break;
+  case NET_EVPN:
+    if (id & 1)
+      net_fill_evpn_mac(key, rd, 1, mac_from_u64(id));
+    else
+      net_fill_evpn_mac_ip(key, rd, 1, mac_from_u64(id), ipa_from_u32(id));
+    break;
+  }
+}
+
+static int
+t_vpn_rehash(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  const uint families[] = { NET_VPN4, NET_VPN6, NET_ETH, NET_EVPN };
+  for (uint pos = 0; pos < ARRAY_SIZE(families); pos++)
+  {
+    pool *storage = rp_new(&root_pool, "VPN FIB");
+    struct fib table;
+    fib_init(&table, storage, families[pos], sizeof(struct test_node), OFFSETOF(struct test_node, n), 12, NULL);
+    net_addr_union key = {};
+    struct test_node *routes[8300];
+    for (uint id = 0; id < ARRAY_SIZE(routes); id++)
+    {
+      fill_vpn_key(&key.n, families[pos], id);
+      routes[id] = fib_get(&table, &key.n);
+    }
+    bt_assert(table.hash_order == 14);
+    u32 previous = 0;
+    FIB_WALK(&table, struct test_node, route)
+    {
+      u32 hash = net_hash(route->n.addr);
+      bt_assert(hash >= previous);
+      previous = hash;
+    }
+    FIB_WALK_END;
+    for (uint id = 0; id < ARRAY_SIZE(routes); id++)
+    {
+      fill_vpn_key(&key.n, families[pos], id);
+      bt_assert(fib_get(&table, &key.n) == routes[id]);
+      fib_delete(&table, routes[id]);
+    }
+    bt_assert(!table.entries && table.hash_order == 10);
+    rfree(storage);
+  }
+  bt_bird_cleanup();
+  return 1;
+}
+
 static int UNUSED
 t_bench_fib_datasets(void)
 {
@@ -267,6 +325,7 @@ main(int argc, char *argv[])
   bt_test_suite(t_match_random_net, "Testing random prefix matching");
   bt_test_suite(t_fib_walk, "Testing FIB_WALK() on random FIB");
   bt_test_suite(t_fib_equal_hash, "Finding distinct ROAs with equal hashes across rehash");
+  bt_test_suite(t_vpn_rehash, "VPN FIB grows and shrinks without changing lookup or walk order");
 
   // bt_test_suite(t_bench_fib_datasets, "Benchmark FIB from datasets by random subset of nets");
 
