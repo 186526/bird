@@ -16,6 +16,7 @@
 #define RT_FEED_PREFETCH 32
 #endif
 #include "nest/rt-prefetch.h"
+#include "nest/rt-order.h"
 #include "nest/protocol.h"
 #include "nest/cli.h"
 #include "nest/iface.h"
@@ -34,6 +35,7 @@ struct rt_show_output {
   char info[256];
   const byte *suffix;
   uint suffix_length;
+  uint count_pos, count_end;
 };
 
 static const char *
@@ -365,7 +367,7 @@ rt_show_cleanup(struct cli *c)
   if (d->query_config) fc_destroy(d->query_config);
 
   /* Unlink the iterator */
-  if (d->table_open && !d->trie_walk)
+  if (d->table_open && !d->trie_walk && !output->count_end)
     fit_get(&d->tab->table->fib, &d->fit);
 
   if (d->walk_lock)
@@ -516,6 +518,58 @@ rt_show_count_step(struct cli *client, struct rt_show_data *show, struct fib *fi
   return cursor->prev != NULL;
 }
 
+/* A read-only full-table count exposes no prefix order. The numeric
+ * cursor survives CLI yields, unlike pointers to routes or their pages. */
+static int
+rt_count_ordered(struct cli *client, struct rt_show_data *show, uint budget)
+{
+  struct rt_show_output *output = client->rover;
+  struct rt_order *order = show->tab->table->order;
+  uint end = MIN(output->count_end, order->end);
+  rte *batch[CONFIG_FILTER_BATCH_WIDTH];
+  uint used = 0;
+
+  while (output->count_pos < end && budget-- && !rt_show_yield(show))
+  {
+    net *network = rt_order_read(order, output->count_pos++, 0);
+    rte *route = network ? network->routes : NULL;
+    if (route && route->next)
+    {
+      if (used)
+        rt_show_batch(client, show, batch, used);
+      used = 0;
+      if (rt_show_yield(show))
+      {
+        output->count_pos--;
+        return 1;
+      }
+      rt_show_net(client, network, show, BIRD_FC_CONTINUE);
+      if (show->resume_net)
+        return 1;
+    }
+    else if (!rte_is_valid(route))
+      show->examined++;
+    else if (!show->filter)
+    {
+      show->examined++;
+      show->net_counter++;
+      show->rt_counter++;
+      show->show_counter++;
+    }
+    else
+      batch[used++] = route;
+
+    if (used && (used == ARRAY_SIZE(batch) || used == show->remaining || show->examined + used >= 4096))
+    {
+      rt_show_batch(client, show, batch, used);
+      used = 0;
+    }
+  }
+  if (used)
+    rt_show_batch(client, show, batch, used);
+  return output->count_pos < end;
+}
+
 static void
 rt_show_cont(struct cli *c)
 {
@@ -561,7 +615,13 @@ rt_show_cont(struct cli *c)
     if (d->trie_walk && !d->walk_state)
       d->walk_state = lp_allocz(c->parser_pool, sizeof (struct f_trie_walk_state));
 
-    if (d->trie_walk)
+    output->count_pos = output->count_end = 0;
+    if (tab->order && fib->entries >= 4096 && d->stats == 2 && !d->addr &&
+        !d->primary_only && !d->filtered && !d->damped && !d->export_mode &&
+        !d->tab->export_channel && !d->show_protocol &&
+        (!d->filter || fc_can_batch(d->filter)))
+      output->count_end = tab->order->end;
+    else if (d->trie_walk)
     {
       d->walk_lock = rt_lock_trie(tab);
       trie_walk_init(d->walk_state, tab->trie, d->addr);
@@ -591,7 +651,12 @@ rt_show_cont(struct cli *c)
     if (d->resume_net || rt_show_yield(d)) return;
   }
 
-  if (rt_show_plain_count(d))
+  if (output->count_end && tab->order)
+  {
+    if (rt_count_ordered(c, d, max))
+      return;
+  }
+  else if (rt_show_plain_count(d))
   {
     if (rt_show_count_step(c, d, fib, max))
       return;
