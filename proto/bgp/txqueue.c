@@ -35,6 +35,7 @@ struct bgp_txq {
   byte *tags;
   uint allocated, used, stride, mask, free, high, live, garbage;
   uint sweep;
+  u32 max_net_hash;
   struct bgp_bucket *cursor;
   uint prev;
 };
@@ -47,9 +48,8 @@ tx_at(struct bgp_txq *queue, uint index)
 }
 
 static inline uint
-tx_hash(const net_addr *addr)
+tx_hash(u32 hash)
 {
-  uint hash = net_hash(addr);
   return u32_hash(hash ^ (hash >> 16));
 }
 
@@ -171,6 +171,7 @@ bgp_tx_reset(struct bgp_channel *channel)
     memset(queue->heads, 0, (queue->mask + 1) * (sizeof(u32) + 1));
 
   queue->free = queue->high = queue->garbage = queue->sweep = queue->prev = 0;
+  queue->max_net_hash = 0;
   queue->cursor = NULL;
 }
 
@@ -190,7 +191,7 @@ tx_grow(struct bgp_channel *channel)
 static inline void
 tx_reindex(struct bgp_txq *queue, struct tx_item *item, uint index)
 {
-  u32 hash = tx_hash((const net_addr *) item->net);
+  u32 hash = tx_hash(net_hash((const net_addr *) item->net));
   uint slot = (hash >> 8) & queue->mask;
   queue->tags[slot] |= tx_tag(hash);
   item->chain = queue->heads[slot];
@@ -307,11 +308,19 @@ bgp_tx_put(struct bgp_channel *channel, struct bgp_bucket *bucket, const net_add
   if (queue->live >= 3 * (queue->mask + 1))
     tx_resize(channel);
 
-  u32 hash = tx_hash(net);
+  /* FIB walks visit prefixes in hash order. A strict new maximum cannot
+   * match any queued prefix, even if unrelated updates interleave. Keep
+   * indexing every item for later replacements and equal-hash keys. */
+  u32 key = net_hash(net);
+  int new_max = key > queue->max_net_hash;
+  if (new_max)
+    queue->max_net_hash = key;
+
+  u32 hash = tx_hash(key);
   uint slot = (hash >> 8) & queue->mask;
   u32 *head = &queue->heads[slot];
   byte tag = tx_tag(hash);
-  int possible = queue->tags[slot] & tag;
+  int possible = !new_max && (queue->tags[slot] & tag);
   queue->tags[slot] |= tag;
   for (u32 *link = head; possible && *link; )
   {

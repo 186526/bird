@@ -20,11 +20,11 @@ network(uint family, u32 id)
 static u32
 find_collision(const net_addr *first)
 {
-  u32 target = tx_hash(first);
+  u32 target = tx_hash(net_hash(first));
   for (u32 id = 2; id < (1u << 24); id++)
   {
     net_addr_union candidate = network(first->type, id);
-    u32 hash = tx_hash(&candidate.n);
+    u32 hash = tx_hash(net_hash(&candidate.n));
     /* Require the collision to survive two doublings of the slot count. */
     if ((tx_tag(hash) == tx_tag(target)) &&
         !(((hash ^ target) >> 8) & (4 * TX_CHUNK - 1)))
@@ -88,6 +88,55 @@ check_collisions(uint family)
 }
 
 static void
+check_interleaved_walk(uint family)
+{
+  struct bgp_channel channel = { .pool = rp_new(&root_pool, "walk"), .c.net_type = family };
+  bgp_tx_init(&channel);
+  struct bgp_txq *queue = channel.txq;
+  struct bgp_bucket pending = { .queue = queue, .compact = 1 };
+  struct bgp_bucket moved = { .queue = queue, .compact = 1 };
+  net_addr_union low = network(family, 1);
+  net_addr_union high = network(family, 2);
+  int ordered = net_hash(&low.n) < net_hash(&high.n);
+  uint first = ordered ? 1 : 2, last = ordered ? 2 : 1;
+  low = network(family, first);
+  high = network(family, last);
+  assert(net_hash(&high.n) > net_hash(&low.n));
+
+  bgp_tx_put(&channel, &pending, &low.n);
+  bgp_tx_put(&channel, &pending, &high.n);
+  bgp_tx_put(&channel, &moved, &low.n);
+  bgp_tx_put(&channel, &moved, &high.n);
+  assert(queue->live == 2 && bgp_tx_empty(&pending));
+  expect_prefix(&moved, family, first);
+  expect_prefix(&moved, family, last);
+  bgp_tx_reset(&channel);
+  assert(!queue->max_net_hash);
+  rfree(channel.pool);
+}
+
+static void
+check_equal_hash(void)
+{
+  struct bgp_channel channel = { .pool = rp_new(&root_pool, "equal"), .c.net_type = NET_IP4 };
+  bgp_tx_init(&channel);
+  struct bgp_bucket pending = { .queue = channel.txq, .compact = 1 };
+  net_addr_union host = network(NET_IP4, 0);
+  net_addr_union pair = { .ip4 = NET_ADDR_IP4(_MI4(0xb4000000), 31) };
+  assert(net_hash(&host.n) == net_hash(&pair.n));
+  bgp_tx_put(&channel, &pending, &host.n);
+  bgp_tx_put(&channel, &pending, &pair.n);
+  bgp_tx_put(&channel, &pending, &host.n);
+  assert(channel.txq->live == 2);
+  byte wire[5];
+  assert(bgp_tx_encode(&pending, wire, sizeof(wire), sizeof(wire)) == 5);
+  assert(wire[0] == 31 && get_u32(wire + 1) == 0xb4000000);
+  expect_prefix(&pending, NET_IP4, 0);
+  assert(bgp_tx_empty(&pending));
+  rfree(channel.pool);
+}
+
+static void
 check_origin_lifetime(uint family)
 {
   struct bgp_proto peer = {};
@@ -142,6 +191,9 @@ int main(void)
   log_switch(1, NULL, NULL);
   check_collisions(NET_IP4);
   check_collisions(NET_IP6);
+  check_interleaved_walk(NET_IP4);
+  check_interleaved_walk(NET_IP6);
+  check_equal_hash();
   check_origin_lifetime(NET_IP4);
   check_origin_lifetime(NET_IP6);
   puts("PASS origin lifetimes");

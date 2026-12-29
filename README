@@ -92,9 +92,11 @@ Grouped BGP refresh experiment
 ==============================
 
 This branch allows independent prefixes to share UPDATE messages during
-eligible refreshes. The unicast queue uses a per-slot membership bitmap
-to skip negative lookups. A possible match still requires comparing the
-entire prefix. ADD-PATH continues to use the original queue.
+eligible refreshes. The unicast queue tracks the largest prefix hash seen
+since the last drain. A larger hash skips the collision chain during ordered
+table walks. All prefixes enter the index. Equal or smaller hashes use the
+per-slot bitmap and full prefix comparison for possible matches. ADD-PATH
+continues to use the original queue.
 
 Each channel can reuse exported attributes while the matching bucket
 remains queued. A synchronously encoded attribute block is saved only
