@@ -451,10 +451,10 @@ def traffic(conn, load, capture):
         capture.take(phase, conn)
 
 
-def config_of(bgp_replay, routes, suite):
+def config_of(bgp_replay, routes, suite, policy="import"):
     """The configuration which bgp_replay itself uses for the same input."""
     args = argparse.Namespace(routes=routes, group=5, ipv6=suite == "ip6", senders=SENDERS,
-                              receivers=RECEIVERS, filter="import", tables="")
+                              receivers=RECEIVERS, filter=policy, tables="")
     return bgp_replay.config(args, bgp_replay.Family(args.ipv6))
 
 
@@ -540,7 +540,7 @@ def run_suite(args, suite, out, bgp_replay, netlab):
     try:
         load = bgp_replay.Load(argparse.Namespace(routes=args.routes, group=5, ipv6=suite == "ip6",
                                                   senders=SENDERS, receivers=RECEIVERS))
-        config = config_of(bgp_replay, args.routes, suite)
+        config = config_of(bgp_replay, args.routes, suite, args.policy)
         captures = [replay(bgp_replay, netlab, suite, binary, impl, out, load, config)
                     for impl, binary in (("ref", args.ref), ("new", args.new))]
         compare(captures, args.mode, suite)
@@ -560,6 +560,7 @@ def parse(argv=None):
     parser.add_argument("--suite", nargs="+", choices=sorted(SUITES), default=["ip4"])
     parser.add_argument("--out", help="directory of the captures")
     parser.add_argument("--mode", choices=["strict", "optimized"], default="strict")
+    parser.add_argument("--policy", choices=["import", "clients"], default="import")
     parser.add_argument("--routes", type=int, default=20000, help="networks of the replay")
     parser.add_argument("--replay", default=str(DEFAULT_REPLAY), help="directory of bgp_replay.py")
     return parser.parse_args(argv)

@@ -797,6 +797,7 @@ struct export_eval {
   linpool *pool;
   int silent;
   uint verdict;
+  int flags;
 };
 
 static rte *
@@ -807,7 +808,7 @@ export_filter_(struct channel *c, rte *rt0, rte **rt_free, struct export_eval ev
   struct proto_stats *stats = &c->stats;
   int silent = eval.silent;
   /* A rejected route is discarded by a silent caller, so its attributes are unobservable */
-  int flags = silent ? (FF_SILENT | FF_DISCARD_REJECT) : 0;
+  int flags = eval.flags | (silent ? (FF_SILENT | FF_DISCARD_REJECT) : 0);
   rte *rt;
   int v;
 
@@ -938,7 +939,14 @@ rt_notify_basic(struct channel *c, net *net, struct basic_update update)
     c->stats.exp_withdraws_received++;
 
   if (new)
-    new = export_filter_(c, new, &new_free, (struct export_eval) { rte_update_pool, 0, update.verdict });
+  {
+    struct export_eval eval = { .pool = rte_update_pool, .verdict = update.verdict };
+#ifdef CONFIG_BGP
+    if ((c->proto->proto == &proto_bgp) && !c->out_table)
+      eval.flags = FF_BGP_NOTIFY;
+#endif
+    new = export_filter_(c, new, &new_free, eval);
+  }
 
   if (old && !bmap_test(&c->export_map, old->id))
     old = NULL;

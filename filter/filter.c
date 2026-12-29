@@ -46,6 +46,9 @@
 #include "filter/eval_ctx.h"
 #include "filter/data.h"
 #include "filter/path_cache.h"
+#ifdef CONFIG_BGP
+#include "proto/bgp/bgp.h"
+#endif
 
 
 /* Exception bits */
@@ -408,6 +411,31 @@ fc_resume(struct filter_state *fs, const struct f_line *line, uint32_t pc)
   return interpret_from(fs, line, 0, NULL, NULL, pc);
 }
 
+/* At the end of direct BGP export, normalization preserves the original
+ * origin bit and clears freshness. A no-op community edit can therefore
+ * retain the cached RTA. MED and next-hop edits do not have this property. */
+static inline int
+f_same_community(const struct filter_state *state)
+{
+#ifdef CONFIG_BGP
+  ea_list *pending = state->pending;
+  if (!(state->flags & FF_BGP_NOTIFY) || state->old_rta || !pending ||
+      pending->count != 1 || pending->next != (*state->rte)->attrs->eattrs)
+    return 0;
+
+  const eattr *edit = pending->attrs;
+  if (edit->undef || edit->id != EA_CODE(PROTOCOL_BGP, BA_COMMUNITY))
+    return 0;
+
+  const eattr *original = ea_find(pending->next, edit->id);
+  return original && original->type == EAF_TYPE_INT_SET && edit->type == original->type &&
+    edit->flags == original->flags && edit->u.ptr == original->u.ptr;
+#else
+  (void) state;
+  return 0;
+#endif
+}
+
 /**
  * f_run - run a filter for a route
  * @filter: filter to run
@@ -466,7 +494,8 @@ f_run_args(const struct filter *filter, struct rte **rte, struct linpool *tmp_po
   enum filter_return fret = (result == BIRD_FC_CONTINUE) ?
     interpret(&filter_state, filter->root, argc, argv, NULL) : result;
 
-  if (filter_state.pending && (fret == F_ACCEPT || !(flags & FF_DISCARD_REJECT)))
+  if (filter_state.pending && (fret == F_ACCEPT || !(flags & FF_DISCARD_REJECT)) &&
+      !(rte_cow && f_same_community(&filter_state)))
   {
     if (!rte_cow && !filter_state.old_rta)
     {
