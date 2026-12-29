@@ -200,7 +200,10 @@ and python3 -B test/evpn_mac.py --rust ../BIRD2-Rust ./bird.
 L3VPN supplies the same capacity hint for IP and VPN destinations.
 For VPN-to-IP imports each instance can reuse the last translation of
 nonrecursive cached attributes on the same IP channel without damping
-or import policy. VPN export still resolves labels per route.
+or import policy. For aggregate IP-to-VPN export the same restriction
+applies. Reuse also excludes existing labels and direct VRF next hops
+whose eligibility depends on interface flags. Reconfiguration and
+shutdown release both translations.
 Run python3 -B test/vpn_fast.py in an isolated network namespace to
 check both address families, target changes and withdrawals.
 

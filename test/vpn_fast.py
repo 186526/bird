@@ -1,4 +1,5 @@
 """Check L3VPN target replacement, MPLS stripping and refresh in both families."""
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -32,6 +33,8 @@ protocol static plain {{
     route 10.0.0.0/24 blackhole;
     route 10.0.1.0/24 blackhole;
     route 10.0.2.0/24 prohibit;
+    route 10.0.3.0/24 blackhole {{ mpls_class = 42; }};
+    route 10.0.4.0/24 blackhole {{ mpls_class = 42; }};
 }}
 protocol static tagged {{
     ipv6 {{ table red6; }};
@@ -44,6 +47,15 @@ protocol static tagged {{
 """
 
 
+def verify_labels(query):
+    result = query("show route table shared4 all")
+    matches = re.findall(r"10\.0\.(\d+)\.0/24 mpls (\d+)", result)
+    labels = {int(index): int(label) for index, label in matches}
+    check(set(labels) == set(range(5)), result)
+    check(labels[0] == labels[1] and labels[3] == labels[4], result)
+    check(len(set(labels.values())) == 3, result)
+
+
 def verify(query, target):
     for family in (4, 6):
         vpn = f"show route table shared{family} all"
@@ -52,8 +64,9 @@ def verify(query, target):
         expect(query, output, rf"\(rt, 65000, {target}\)")
         result = query(output)
         check("mpls_label:" not in result and "mpls_policy:" not in result, result)
-        check(result.count("(rt, 65000,") == (3 if family == 4 else 1), result)
+        check(result.count("(rt, 65000,") == (5 if family == 4 else 1), result)
         if family == 4:
+            verify_labels(query)
             for index, kind in enumerate(("blackhole", "blackhole", "prohibit")):
                 route = query(f"show route table blue4 10.0.{index}.0/24 all")
                 check(kind in route and f"(rt, 65000, {target})" in route, route)

@@ -225,18 +225,28 @@ l3vpn_export_attrs(struct l3vpn_proto *p, ea_list *source, struct l3vpn_attrs *s
 }
 
 static void
-l3vpn_clear_import(struct l3vpn_import_cache *cache)
+l3vpn_clear_cache(struct l3vpn_cache *cache)
 {
   rta_free(cache->input);
   rta_free(cache->output);
-  *cache = (struct l3vpn_import_cache) {};
+  *cache = (struct l3vpn_cache) {};
+}
+
+static rta *
+l3vpn_remember(struct l3vpn_cache *cache, struct channel *dst, rta *input, rta *output)
+{
+  l3vpn_clear_cache(cache);
+  cache->channel = dst;
+  cache->input = rta_clone(input);
+  cache->output = rta_lookup(output);
+  return rta_clone(cache->output);
 }
 
 static void
 l3vpn_import(struct channel *dst, const net_addr *prefix, struct rte_src *source, rta *input)
 {
   struct l3vpn_proto *vpn = (void *) dst->proto;
-  struct l3vpn_import_cache *cache = &vpn->imported;
+  struct l3vpn_cache *cache = &vpn->imported;
   bool reuse = rta_is_cached(input) && !input->hostentry && !dst->damping && !dst->in_filter;
   struct l3vpn_attrs storage;
   rta *output;
@@ -256,16 +266,62 @@ l3vpn_import(struct channel *dst, const net_addr *prefix, struct rte_src *source
     };
     nexthop_link(output, &input->nh);
     if (reuse)
-    {
-      /* Only the IP destination strips the label policy. VPN export
-       * must resolve the FEC for each prefix, even for identical inputs. */
-      l3vpn_clear_import(cache);
-      cache->channel = dst;
-      cache->input = rta_clone(input);
-      cache->output = rta_lookup(output);
-      output = rta_clone(cache->output);
-    }
+      output = l3vpn_remember(cache, dst, input, output);
   }
+
+  rte_update2(dst, prefix, rte_get_temp(output, source), source);
+}
+
+static bool
+l3vpn_cacheable_export(const struct l3vpn_proto *vpn, const struct channel *dst, rta *input)
+{
+  const struct mpls_channel *mpls = (void *) vpn->p.mpls_channel;
+  if ((mpls->label_policy != MPLS_POLICY_AGGREGATE) || dst->damping || dst->in_filter ||
+      !rta_is_cached(input) || input->hostentry)
+    return false;
+
+  /* Direct next hops depend on mutable interface flags in a VRF. */
+  if (vpn->p.vrf && (input->dest == RTD_UNICAST))
+    for (const struct nexthop *hop = &input->nh; hop; hop = hop->next)
+      if (ipa_zero(hop->gw))
+        return false;
+
+  /* Early normalization would lose the origin bit of a masked label. */
+  return !ea_find(input->eattrs, EA_MPLS_LABEL);
+}
+
+static void
+l3vpn_export(struct channel *dst, const net_addr *prefix, struct rte_src *source, rta *input)
+{
+  struct l3vpn_proto *vpn = (void *) dst->proto;
+  struct l3vpn_cache *cache = &vpn->exported;
+  if ((cache->input == input) && (cache->channel == dst))
+  {
+    rte_update2(dst, prefix, rte_get_temp(rta_clone(cache->output), source), source);
+    return;
+  }
+
+  struct l3vpn_attrs storage;
+  rta *output = alloca(RTA_MAX_SIZE);
+  *output = (rta) {
+    .source = RTS_L3VPN,
+    .scope = SCOPE_UNIVERSE,
+    .dest = input->dest,
+    .pref = dst->preference,
+  };
+  nexthop_link(output, &input->nh);
+  l3vpn_export_attrs(vpn, input->eattrs, &storage, dst->damping);
+  output->eattrs = &storage.list;
+
+  /* Replace MPLS-incompatible nexthop with lookup in VRF table */
+  if (vpn->p.vrf && !mpls_valid_nexthop(output))
+  {
+    output->dest = RTD_UNICAST;
+    output->nh = (struct nexthop) { .iface = vpn->p.vrf };
+  }
+
+  if (l3vpn_cacheable_export(vpn, dst, input))
+    output = l3vpn_remember(cache, dst, input, output);
 
   rte_update2(dst, prefix, rte_get_temp(output, source), source);
 }
@@ -322,34 +378,10 @@ l3vpn_rt_notify(struct proto *P, struct channel *c0, net *net, rte *new, rte *ol
   }
 
   fib_hint_feed(&dst->table->fib, &c0->table->fib);
-  if (!export)
-  {
+  if (export)
+    l3vpn_export(dst, n, src, new->attrs);
+  else
     l3vpn_import(dst, n, src, new->attrs);
-    return;
-  }
-
-  struct l3vpn_attrs storage;
-  const rta *input = new->attrs;
-  rta *output = alloca(RTA_MAX_SIZE);
-  *output = (rta) {
-    .source = RTS_L3VPN,
-    .scope = SCOPE_UNIVERSE,
-    .dest = input->dest,
-    .pref = dst->preference,
-  };
-
-  nexthop_link(output, &input->nh);
-  l3vpn_export_attrs(p, input->eattrs, &storage, dst->damping);
-  output->eattrs = &storage.list;
-
-  /* Replace MPLS-incompatible nexthop with lookup in VRF table */
-  if (!mpls_valid_nexthop(output) && p->p.vrf)
-  {
-    output->dest = RTD_UNICAST;
-    output->nh = (struct nexthop) { .iface = p->p.vrf };
-  }
-
-  rte_update2(dst, n, rte_get_temp(output, src), src);
 }
 
 
@@ -502,7 +534,8 @@ l3vpn_shutdown(struct proto *P)
 {
   struct l3vpn_proto *p = (void *) P;
 
-  l3vpn_clear_import(&p->imported);
+  l3vpn_clear_cache(&p->imported);
+  l3vpn_clear_cache(&p->exported);
   proto_shutdown_mpls_map(P, 1);
 
   return PS_DOWN;
@@ -524,7 +557,8 @@ l3vpn_reconfigure(struct proto *P, struct proto_config *CF)
   if (!rd_equal(p->rd, cf->rd))
     return 0;
 
-  l3vpn_clear_import(&p->imported);
+  l3vpn_clear_cache(&p->imported);
+  l3vpn_clear_cache(&p->exported);
   int import_changed = !same_tree(p->import_target, cf->import_target);
   int export_changed = !same_tree(p->export_target, cf->export_target);
 
