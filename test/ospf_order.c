@@ -18,10 +18,43 @@ verify(struct ospf_proto *proto)
 }
 
 static void
+check_route_hints(struct ospf_proto *proto, pool *storage)
+{
+  uint family = proto->ospf2 ? NET_IP4 : NET_IP6;
+  fib_init(&proto->rtf, storage, family, sizeof(ort), OFFSETOF(ort, fn), 0, NULL);
+  BUFFER_INIT(proto->ext_routes, storage, 8);
+  ospf_prepare_ext_routes(proto, 4097);
+  net_addr_union prefix = {};
+  for (uint index = 0; index < 4097; index++)
+  {
+    if (proto->ospf2)
+      prefix.ip4 = NET_ADDR_IP4(_MI4(index), 32);
+    else
+      prefix.ip6 = NET_ADDR_IP6(_MI6(index, 0, 0, 0), 128);
+    ort *route = ospf_ext_route(proto, index, &prefix.n);
+    assert(route == fib_find(&proto->rtf, &prefix.n));
+  }
+
+  /* Two advertisements for one prefix, then remove their shared route. */
+  ort *last = ospf_ext_route(proto, 4096, &prefix.n);
+  assert(ospf_ext_route(proto, 0, &prefix.n) == last);
+  ospf_delete_route(proto, last);
+  assert(!proto->ext_routes.used);
+  ospf_prepare_ext_routes(proto, 1);
+  assert(!proto->ext_routes.data[0]);
+  ospf_prepare_ext_routes(proto, 4097);
+  assert(!proto->ext_routes.data[4096]);
+  assert(!fib_find(&proto->rtf, &prefix.n));
+  ort *added = ospf_ext_route(proto, 4096, &prefix.n);
+  assert(added == fib_find(&proto->rtf, &prefix.n));
+}
+
+static void
 run_check(int version2)
 {
   struct ospf_proto proto = { .ospf2 = version2, .router_id = 1 };
   pool *storage = rp_new(&root_pool, "test");
+  check_route_hints(&proto, storage);
   proto.gr = ospf_top_new(&proto, storage);
   s_init_list(&proto.lsal);
   BUFFER_INIT(proto.lsa_order, storage, 64);

@@ -357,9 +357,8 @@ ri_install_asbr(struct ospf_proto *p, u32 rid, const orta *new)
 }
 
 static inline void
-ri_install_ext(struct ospf_proto *p, net_addr *net, const orta *new)
+ri_install_ext(struct ospf_proto *p, ort *old, const orta *new)
 {
-  ort *old = fib_get(&p->rtf, net);
   int cmp = orta_compare_ext(p, new, &old->n);
 
   if (cmp > 0)
@@ -1517,6 +1516,7 @@ ospf_ext_spf(struct ospf_proto *p, const struct ospf_spf_inputs *inputs)
     return;
 
   struct ospf_asbr_slot slots[64] = {};
+  ospf_prepare_ext_routes(p, inputs->count);
   for (uint pos = 0; pos < inputs->count; pos++)
   {
     struct top_hash_entry *en = inputs->external[pos];
@@ -1525,6 +1525,12 @@ ospf_ext_spf(struct ospf_proto *p, const struct ospf_spf_inputs *inputs)
       struct top_hash_entry *ahead = inputs->external[pos + 8];
       __builtin_prefetch(ahead);
       __builtin_prefetch(ahead->lsa_body);
+      ort *route = p->ext_routes.data[pos + 8];
+      if (route)
+      {
+        __builtin_prefetch(route);
+        __builtin_prefetch(route->fn.addr);
+      }
     }
 
     orta nfa = {};
@@ -1649,7 +1655,7 @@ ospf_ext_spf(struct ospf_proto *p, const struct ospf_spf_inputs *inputs)
     nfa.oa = atmp; /* undefined in RFC 2328 */
     nfa.en = en; /* store LSA for later (NSSA processing) */
 
-    ri_install_ext(p, &rt.net, &nfa);
+    ri_install_ext(p, ospf_ext_route(p, pos, &rt.net), &nfa);
   }
 }
 
@@ -2211,7 +2217,7 @@ again1:
 	idm_free(&p->idm, nf->lsa_id);
 
       FIB_ITERATE_PUT(&fit);
-      fib_delete(fib, nf);
+      ospf_delete_route(p, nf);
       goto again1;
     }
   }

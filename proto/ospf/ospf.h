@@ -230,6 +230,7 @@ struct ospf_proto
   u8 gr_cleanup;		/* GR cleanup scheduled */
   btime gr_timeout;		/* The end time of grace restart recovery */
   struct fib rtf;		/* Routing table */
+  BUFFER_(struct ort *) ext_routes;	/* Prefix-checked hints in external LSA order */
   struct idm idm;		/* OSPFv3 LSA ID map */
   u8 ospf2;			/* OSPF v2 or v3 */
   u8 af_ext;			/* OSPFv3-AF extension */
@@ -1135,5 +1136,33 @@ void ospf_receive_lsack(struct ospf_packet *pkt, struct ospf_iface *ifa, struct 
 #include "proto/ospf/rt.h"
 #include "proto/ospf/topology.h"
 #include "proto/ospf/lsalib.h"
+
+/* Rehashing keeps FIB objects stable. Discard all hints before removing
+ * any object, including those shared by multiple advertisements. */
+static inline void
+ospf_delete_route(struct ospf_proto *proto, ort *route)
+{
+  BUFFER_FLUSH(proto->ext_routes);
+  fib_delete(&proto->rtf, route);
+}
+
+static inline void
+ospf_prepare_ext_routes(struct ospf_proto *proto, uint count)
+{
+  uint previous = proto->ext_routes.used;
+  BUFFER_SET(proto->ext_routes, count);
+  if (count > previous)
+    memset(proto->ext_routes.data + previous, 0, (count - previous) * sizeof(ort *));
+}
+
+static inline ort *
+ospf_ext_route(struct ospf_proto *proto, uint pos, const net_addr *prefix)
+{
+  /* LSAs can change prefix, disappear or move between SPF runs. */
+  ort *route = proto->ext_routes.data[pos];
+  if (!route || !net_equal(route->fn.addr, prefix))
+    proto->ext_routes.data[pos] = route = fib_get(&proto->rtf, prefix);
+  return route;
+}
 
 #endif /* _BIRD_OSPF_H_ */
