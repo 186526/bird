@@ -10,6 +10,7 @@
 #include "test/bt-utils.h"
 
 #include "nest/route.h"
+#include "nest/protocol.h"
 
 
 #define TESTS_NUM		10
@@ -584,10 +585,48 @@ t_bench_fib_datasets(void)
   return 1;
 }
 
+static int
+t_route_replace(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  struct rtable_config cfg = { .name = "replace", .addr_type = NET_IP4, .gc_threshold = 64 };
+  rtable *table = rt_setup(&root_pool, &cfg);
+  struct proto owner = { .name = "source" };
+  struct channel channel = { .proto = &owner, .table = table, .channel_state = CS_UP };
+  struct rte_src source = { .proto = &owner }, other = { .proto = &owner };
+  net_addr_union first, second;
+  net_fill_ip4(&first.n, ip4_from_u32(0xc0000200), 24);
+  net_fill_ip4(&second.n, ip4_from_u32(0xc6336400), 24);
+  rta key = { .source = RTS_STATIC, .dest = RTD_BLACKHOLE, .pref = 100 };
+  rta *attrs = rta_lookup(&key);
+  rte *initial = rte_get_temp(rta_clone(attrs), &source);
+  rte_update2(&channel, &first.n, initial, &source);
+  uint id = initial->id;
+  initial->pflags = 7;
+  key.pref++;
+  rte *replacement = rte_get_temp(rta_lookup(&key), &source);
+  rte_update2(&channel, &first.n, replacement, &source);
+  bt_assert(net_find(table, &first.n)->routes == replacement && replacement->id == id);
+  bt_assert(source.uc == 1 && attrs->uc == 1);
+
+  rte *reused = rte_get_temp(attrs, &other);
+  bt_assert(reused == initial && !reused->next && !reused->sender && !reused->net);
+  bt_assert(!reused->pflags && !reused->flags && !reused->id && !reused->import_verdict);
+  rte_update2(&channel, &second.n, reused, &other);
+  bt_assert(net_find(table, &second.n)->routes == reused && reused->id != id);
+  rte_update2(&channel, &first.n, NULL, &source);
+  rte_update2(&channel, &second.n, NULL, &other);
+  bt_assert(!source.uc && !other.uc && !table->rt_count && !channel.stats.imp_routes);
+  bt_bird_cleanup();
+  return 1;
+}
+
 int
 main(int argc, char *argv[])
 {
   bt_init(argc, argv);
+  bt_test_suite(t_route_replace, "Reuse a replaced route across prefixes and sources");
   bt_test_suite(t_sparse_lengths, "Sparse IP and VPN prefix lengths");
   bt_test_suite(t_fib_reserve, "Reserve capacity and retain existing nodes");
   bt_test_suite(t_fib_feed, "Bound feed growth and retain suspended readers");

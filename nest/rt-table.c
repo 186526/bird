@@ -123,6 +123,7 @@
 pool *rt_table_pool;
 
 static slab *rte_slab;
+static rte *rte_spare;			/* One empty replacement slot on the routing thread */
 linpool *rte_update_pool;
 
 list routing_tables;
@@ -671,7 +672,11 @@ rte_find(net *net, struct rte_src *src)
 rte *
 rte_get_temp(rta *a, struct rte_src *src)
 {
-  rte *e = sl_alloc(rte_slab);
+  rte *e = rte_spare;
+  if (e)
+    rte_spare = NULL;
+  else
+    e = sl_alloc(rte_slab);
 
   e->attrs = a;
   e->id = 0;
@@ -1329,11 +1334,17 @@ rte_free(rte *e)
 }
 
 static inline void
-rte_free_quick(rte *e)
+rte_release_refs(rte *route)
 {
-  rt_unlock_source(e->src);
-  rta_free(e->attrs);
-  sl_free(e);
+  rt_unlock_source(route->src);
+  rta_free(route->attrs);
+}
+
+static inline void
+rte_free_quick(rte *route)
+{
+  rte_release_refs(route);
+  sl_free(route);
 }
 
 int
@@ -1678,7 +1689,16 @@ announce:
       if (!new)
 	hmap_clear(&table->id_map, old->id);
 
-      rte_free_quick(old);
+      /* Keep one slot only after all notifications have returned. Do not
+       * keep the source or the attributes pinned between updates. */
+      if (new && !rte_spare)
+      {
+        rte_release_refs(old);
+        *old = (rte) {};
+        rte_spare = old;
+      }
+      else
+        rte_free_quick(old);
     }
 }
 
@@ -2441,6 +2461,7 @@ rt_init(void)
   rta_init();
   rt_table_pool = rp_new(&root_pool, "Routing tables");
   rte_update_pool = lp_new_default(rt_table_pool);
+  rte_spare = NULL;
   rte_slab = sl_new(rt_table_pool, sizeof(rte));
   init_list(&routing_tables);
 }

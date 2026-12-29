@@ -136,6 +136,12 @@ A suspended iterator stays on its node. The larger index may use four
 times as many buckets as a normal growth step until more prefixes arrive
 or the destination shrinks.
 
+The routing thread keeps one empty route slot for the next temporary
+route after a replacement. Notifications finish and both references
+are released before the slot is cleared. Withdrawals return their
+slots directly to the slab. Run obj/nest/rt-fib_test to check reuse
+across sources, route IDs and withdrawals.
+
 Babel checks the next prefix in each neighbour's existing route list
 before searching the table. Run python3 -B test/babel_expiry.py in an
 isolated network namespace to check reordering, retraction and expiry.
