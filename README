@@ -147,6 +147,10 @@ check both address families, target changes and withdrawals.
 EVPN supplies capacity hints for MAC announcements in either direction.
 Use --routes 131074 with test/evpn_mac.py to exercise large bridge feeds.
 
+EVPN tables use a per-table slab for keys up to the size of a MAC-only
+address. Longer keys retain variable-size allocation. Run
+obj/nest/rt-fib_test to check mixed key sizes and slot reuse.
+
 Static Ethernet imports with unconditional acceptance reserve space for
 the configured networks even when the bridge has multicast entries.
 The reservation keeps the existing entries and their readers.

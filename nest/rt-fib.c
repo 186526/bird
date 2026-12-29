@@ -166,7 +166,9 @@ fib_ht_free(struct fib_node **h)
 void
 fib_init(struct fib *f, pool *p, uint addr_type, uint node_size, uint node_offset, uint hash_order, fib_init_fn init)
 {
-  uint addr_length = net_addr_length[addr_type];
+  /* Ethernet-only MACs dominate bridge feeds. Longer EVPN keys still
+   * need the variable-size allocator, including MACs with an IP. */
+  uint addr_length = (addr_type == NET_EVPN) ? sizeof(net_addr_evpn_mac) : net_addr_length[addr_type];
 
   if (!hash_order)
     hash_order = HASH_DEF_ORDER;
@@ -394,6 +396,13 @@ fib_find_slot(struct fib *fib, const net_addr *addr, struct fib_node ***slot)
   }
 }
 
+static inline int
+fib_uses_slab(const struct fib *table, const net_addr *key)
+{
+  return table->fib_slab &&
+    ((table->addr_type != NET_EVPN) || (key->length <= sizeof(net_addr_evpn_mac)));
+}
+
 /**
  * fib_get - find or create a FIB node
  * @f: FIB to work with
@@ -411,7 +420,7 @@ fib_get(struct fib *f, const net_addr *a)
   if (b)
     return b;
 
-  if (f->fib_slab)
+  if (fib_uses_slab(f, a))
     b = sl_alloc(f->fib_slab);
   else
     b = mb_alloc(f->fib_pool, f->node_size + a->length);
@@ -544,7 +553,7 @@ fib_delete(struct fib *f, void *E)
 	      fib_merge_readers(it, l);
 	    }
 
-	  if (f->fib_slab)
+	  if (fib_uses_slab(f, e->addr))
 	    sl_free(E);
 	  else
 	    mb_free(E);

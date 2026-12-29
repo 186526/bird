@@ -261,6 +261,40 @@ fill_vpn_key(net_addr *key, uint family, uint id)
 }
 
 static int
+t_evpn_node_sizes(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  pool *storage = rp_new(&root_pool, "EVPN allocation");
+  struct fib table;
+  fib_init(&table, storage, NET_EVPN, sizeof(struct test_node), OFFSETOF(struct test_node, n), 4, NULL);
+  net_addr_union keys[3] = {};
+  byte data[sizeof(net_addr_evpn_mac) - NET_EVPN_HDR_LENGTH + 1] = {};
+  struct test_node *nodes[ARRAY_SIZE(keys)];
+  for (uint index = 0; index < ARRAY_SIZE(keys); index++)
+  {
+    net_fill_evpn_raw(&keys[index].n, 99, data, sizeof(data) - 2 + index);
+    nodes[index] = fib_get(&table, &keys[index].n);
+  }
+
+  uint size = sizeof(struct test_node) + sizeof(net_addr_evpn_mac);
+  bt_assert(rmemsize(table.fib_slab).effective == 2 * size);
+  fib_delete(&table, nodes[1]);
+  bt_assert(rmemsize(table.fib_slab).effective == size);
+  nodes[1] = fib_get(&table, &keys[1].n);
+  for (uint index = 0; index < ARRAY_SIZE(keys); index++)
+  {
+    bt_assert(fib_find(&table, &keys[index].n) == nodes[index]);
+    fib_delete(&table, nodes[index]);
+  }
+  bt_assert(!rmemsize(table.fib_slab).effective);
+  fib_free(&table);
+  rfree(storage);
+  bt_bird_cleanup();
+  return 1;
+}
+
+static int
 t_vpn_rehash(void)
 {
   bt_bird_init();
@@ -486,6 +520,7 @@ main(int argc, char *argv[])
   bt_test_suite(t_match_random_net, "Testing random prefix matching");
   bt_test_suite(t_fib_walk, "Testing FIB_WALK() on random FIB");
   bt_test_suite(t_fib_equal_hash, "Finding distinct ROAs with equal hashes across rehash");
+  bt_test_suite(t_evpn_node_sizes, "Mix short and long EVPN keys across the slab boundary");
   bt_test_suite(t_vpn_rehash, "VPN FIB grows and shrinks without changing lookup or walk order");
   bt_test_suite(t_fib_head_delete, "FIB insertion after deleting the smallest hash in a bucket");
 
