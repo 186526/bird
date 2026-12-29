@@ -96,6 +96,9 @@ const char * rta_dest_names[RTD_MAX] = {
 pool *rta_pool;
 
 static slab *rta_slab_[4];
+#define RTA_PACKED_LIMIT 384
+#define RTA_PACKED_STEP 16
+static slab *rta_packed[RTA_PACKED_LIMIT / RTA_PACKED_STEP];
 static slab *nexthop_slab_[4];
 static slab *rte_src_slab;
 
@@ -972,93 +975,118 @@ rta_show_sharing(struct cli *c UNUSED)
 #endif
 }
 
-static inline ea_list *
-ea_list_copy(ea_list *o)
+/* The normalized list and its optional index have the same lifetime as
+ * the cached rta. Keep the variable-length MPLS stack ahead of both. */
+static inline rta *
+rta_alloc_with_list(rta *source, size_t list_size)
 {
-  ea_list *n;
-  unsigned i, adpos, elen;
+  size_t extra = 0;
+#ifdef CONFIG_FAST_HELPERS
+  if (source->eattrs->count >= 4 && source->eattrs->count <= 255)
+    extra = sizeof(struct ea_index);
+#endif
+  size_t offset = BIRD_ALIGN(rta_size(source), CPU_STRUCT_ALIGN) + extra;
+  size_t size = offset + list_size;
+  byte flags = source->eattrs->flags & ~(EALF_INDEXED | EALF_SLAB);
+  rta *copy;
+  if (size <= RTA_PACKED_LIMIT)
+  {
+    uint slot = (size - 1) / RTA_PACKED_STEP;
+    if (!rta_packed[slot])
+      rta_packed[slot] = sl_new(rta_pool, (slot + 1) * RTA_PACKED_STEP);
 
-  if (!o)
-    return NULL;
-  ASSERT(!o->next);
-  elen = adpos = sizeof(ea_list) + sizeof(eattr) * o->count;
+    copy = sl_alloc(rta_packed[slot]);
+    flags |= EALF_SLAB;
+  }
+  else
+  {
+    ASSERT_DIE(size <= UINT32_MAX);
+    copy = mb_alloc(rta_pool, size);
+  }
+
+  memcpy(copy, source, rta_size(source));
+  ea_list *list = (void *) ((byte *) copy + offset);
+  copy->eattrs = list;
+  memcpy(list, source->eattrs, sizeof(ea_list) + sizeof(eattr) * source->eattrs->count);
+  list->flags = flags | EALF_CACHED;
+#ifdef CONFIG_FAST_HELPERS
+  if (extra)
+    ea_index_init(list);
+#endif
+  return copy;
+}
+
+static inline rta *
+rta_copy_with_list(rta *source)
+{
+  ea_list *list = source->eattrs;
+  ASSERT(!list->next);
+  size_t offset = sizeof(ea_list) + sizeof(eattr) * list->count;
+  size_t size = offset;
 #ifdef CONFIG_MEMORY_OPTIMIZATIONS
   struct shared_attr *copies[32];
   uint interned = 0;
 #endif
-
-  for(i=0; i<o->count; i++)
+  for (uint pos = 0; pos < list->count; pos++)
+  {
+    eattr *attr = &list->attrs[pos];
+    if (attr->type & EAF_EMBEDDED)
+      continue;
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+    if (pos < ARRAY_SIZE(copies) && (copies[pos] = shared_get(attr)))
     {
-      eattr *a = &o->attrs[i];
-#ifdef CONFIG_MEMORY_OPTIMIZATIONS
-      if (i < ARRAY_SIZE(copies) && !(a->type & EAF_EMBEDDED) && (copies[i] = shared_get(a)))
-      {
-	interned |= 1u << i;
-	continue;
-      }
-#endif
-      if (!(a->type & EAF_EMBEDDED))
-	elen += BIRD_ALIGN(sizeof(struct adata) + a->u.ptr->length, EA_DATA_ALIGN);
+      interned |= 1u << pos;
+      continue;
     }
+#endif
+    size += BIRD_ALIGN(sizeof(adata) + attr->u.ptr->length, EA_DATA_ALIGN);
+  }
 
-  uint extra = 0;
-#ifdef CONFIG_FAST_HELPERS
-  if (o->count >= 4 && o->count <= 255)
-    extra = sizeof(struct ea_index);
-#endif
-  n = (void *) ((byte *) mb_alloc(rta_pool, elen + extra) + extra);
-  memcpy(n, o, adpos);
-  n->flags &= ~EALF_INDEXED;
-#ifdef CONFIG_FAST_HELPERS
-  if (extra) ea_index_init(n);
-#endif
-  n->flags |= EALF_CACHED;
+  rta *copy = rta_alloc_with_list(source, size);
+  ea_list *result = copy->eattrs;
 #ifdef CONFIG_MEMORY_OPTIMIZATIONS
-  n->shared = interned;
+  result->shared = interned;
 #endif
-  for(i=0; i<o->count; i++)
+  for (uint pos = 0; pos < result->count; pos++)
+  {
+    eattr *attr = &result->attrs[pos];
+    if (attr->type & EAF_EMBEDDED)
+      continue;
+#ifdef CONFIG_MEMORY_OPTIMIZATIONS
+    if (pos < ARRAY_SIZE(copies) && (interned & (1u << pos)))
     {
-      eattr *a = &n->attrs[i];
-#ifdef CONFIG_MEMORY_OPTIMIZATIONS
-      if (i < ARRAY_SIZE(copies) && (interned & (1u << i)))
-      {
-	a->u.ptr = &copies[i]->value;
-	continue;
-      }
-#endif
-      if (!(a->type & EAF_EMBEDDED))
-	{
-	  uint size_u = sizeof(struct adata) + a->u.ptr->length;
-	  uint size = BIRD_ALIGN(size_u, EA_DATA_ALIGN);
-	  ASSERT_DIE(adpos + size <= elen);
-
-	  struct adata *d = ((void *) n) + adpos;
-	  memcpy(d, a->u.ptr, size_u);
-	  a->u.ptr = d;
-
-	  adpos += size;
-	}
+      attr->u.ptr = &copies[pos]->value;
+      continue;
     }
-  ASSERT_DIE(adpos == elen);
-  return n;
+#endif
+    size_t bytes = sizeof(adata) + attr->u.ptr->length;
+    ASSERT_DIE(offset + bytes <= size);
+    attr->u.ptr = memcpy((byte *) result + offset, attr->u.ptr, bytes);
+    offset += BIRD_ALIGN(bytes, EA_DATA_ALIGN);
+  }
+  ASSERT_DIE(offset == size);
+  return copy;
 }
 
 static inline void
-ea_free(ea_list *o)
+rta_free_storage(rta *attrs)
 {
-  if (o)
-    {
-      ASSERT(!o->next);
+  ea_list *list = attrs->eattrs;
+  if (!list)
+  {
+    sl_free(attrs);
+    return;
+  }
+
+  ASSERT(!list->next);
 #ifdef CONFIG_MEMORY_OPTIMIZATIONS
-      for (uint mask = o->shared; mask; mask &= mask - 1)
-	shared_put(o->attrs[__builtin_ctz(mask)].u.ptr);
+  for (uint mask = list->shared; mask; mask &= mask - 1)
+    shared_put(list->attrs[__builtin_ctz(mask)].u.ptr);
 #endif
-#ifdef CONFIG_FAST_HELPERS
-      if (o->flags & EALF_INDEXED)
-	return mb_free((struct ea_index *) o - 1);
-#endif
-      mb_free(o);
-    }
+  if (list->flags & EALF_SLAB)
+    sl_free(attrs);
+  else
+    mb_free(attrs);
 }
 
 static int
@@ -1431,12 +1459,16 @@ rta_slab(rta *a)
 static rta *
 rta_copy(rta *o)
 {
-  rta *r = sl_alloc(rta_slab(o));
-
-  memcpy(r, o, rta_size(o));
+  rta *r;
+  if (o->eattrs)
+    r = rta_copy_with_list(o);
+  else
+  {
+    r = sl_alloc(rta_slab(o));
+    memcpy(r, o, rta_size(o));
+  }
   r->uc = 1;
   r->nh.next = nexthop_copy(o->nh.next);
-  r->eattrs = ea_list_copy(o->eattrs);
   return r;
 }
 
@@ -1698,9 +1730,8 @@ rta__free(rta *a)
   rt_unlock_hostentry(a->hostentry);
   if (a->nh.next)
     nexthop_free(a->nh.next);
-  ea_free(a->eattrs);
   a->cached = 0;
-  sl_free(a);
+  rta_free_storage(a);
 #if defined(CONFIG_MEMORY_OPTIMIZATIONS) || defined(RTA_INDEX_DYNAMIC) || defined(RTA_INDEX_SWISS)
   if (rta_cache_size > RTA_MIN_SIZE && rta_cache_count < rta_cache_size / 4)
     rta_rehash(rta_cache_size / 2);
@@ -1807,6 +1838,7 @@ rta_init(void)
   edit_cache = (typeof(edit_cache)) {};
   rta_pool = rp_new(&root_pool, "Attributes");
 
+  memset(rta_packed, 0, sizeof(rta_packed));
   rta_slab_[0] = sl_new(rta_pool, sizeof(rta));
   rta_slab_[1] = sl_new(rta_pool, sizeof(rta) + sizeof(u32));
   rta_slab_[2] = sl_new(rta_pool, sizeof(rta) + sizeof(u32)*2);

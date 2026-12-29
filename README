@@ -100,6 +100,12 @@ with a 7/8 load limit and chained overflow at the budget. RTA_INDEX_SCALAR
 disables SSE2 group comparisons. RTA_INDEX_STATS adds diagnostic counters
 to 'show memory'. Run bash test/rta_index.sh to exercise the index variants.
 
+Cached route attributes and their normalized list share one allocation.
+The list follows the MPLS stack and optional lookup index. Combined sizes
+up to 384 bytes use per-size slabs in 16-byte steps. Larger records use
+a pool block. Routes without a list keep their label-specific slabs.
+Run bash test/rta_index.sh to check both storage paths and shared values.
+
 Linux scan repairs and first installs on eligible empty static-to-kernel
 tables can use BIRD_NETLINK_BATCH (16, 32 or 64 messages, at most 64 KiB).
 Each request is matched to its acknowledgement before its sync bit is set.

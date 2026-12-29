@@ -78,6 +78,48 @@ check_pending(void)
 }
 
 static void
+check_storage(uint labels, uint length)
+{
+  linpool *pool = lp_new(&root_pool);
+  rta *source = lp_allocz(pool, RTA_MAX_SIZE);
+  source->source = RTS_STATIC;
+  source->nh.labels = labels;
+  for (uint pos = 0; pos < labels; pos++)
+    source->nh.label[pos] = 100 + pos;
+
+  rta *plain = rta_lookup(source);
+  assert(!plain->eattrs);
+  rta_free(plain);
+
+  adata *payload = lp_alloc_adata(pool, length);
+  memset(payload->data, 0x55, length);
+  ea_set_attr_ptr(&source->eattrs, pool, EA_CODE(PROTOCOL_BGP, 8), 0, EAF_TYPE_INT_SET, payload);
+  ea_set_attr_ptr(&source->eattrs, pool, EA_CODE(PROTOCOL_BGP, 99), 0, EAF_TYPE_OPAQUE, payload);
+  for (uint code = 3; code <= 5; code++)
+    ea_set_attr_u32(&source->eattrs, pool, EA_CODE(PROTOCOL_BGP, code), 0, EAF_TYPE_INT, code);
+
+  /* rta_lookup normalizes a chain in temporary storage. */
+  ea_list *original = source->eattrs;
+  rta *cached = rta_lookup(source);
+  source->eattrs = original;
+  rta *same = rta_lookup(source);
+  assert(cached == same && cached->uc == 2);
+  rta_free(same);
+  assert(!!(cached->eattrs->flags & EALF_SLAB) == (length == 24));
+  assert((uintptr_t) cached->eattrs % alignof(ea_list) == 0);
+  assert(ea_find(cached->eattrs, EA_CODE(PROTOCOL_BGP, 5))->u.data == 5);
+  assert(adata_same(payload, ea_find(cached->eattrs, EA_CODE(PROTOCOL_BGP, 8))->u.ptr));
+  assert(adata_same(payload, ea_find(cached->eattrs, EA_CODE(PROTOCOL_BGP, 99))->u.ptr));
+  for (uint pos = 0; pos < labels; pos++)
+    assert(cached->nh.label[pos] == 100 + pos);
+
+  rfree(pool);
+  assert(ea_find(cached->eattrs, EA_CODE(PROTOCOL_BGP, 99))->u.ptr->data[length - 1] == 0x55);
+  rta_free(cached);
+  assert(!rta_cache_count);
+}
+
+static void
 check_collisions(void)
 {
   rta *entries[24];
@@ -169,6 +211,9 @@ main(void)
   rta_init();
   check_edits();
   check_pending();
+  check_storage(0, 24);
+  check_storage(1, 24);
+  check_storage(MPLS_MAX_LABEL_STACK, 512);
   check_collisions();
   check_resize();
   check_churn();

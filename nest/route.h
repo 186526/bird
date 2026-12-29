@@ -652,6 +652,7 @@ typedef struct ea_list {
 #define EALF_BISECT 2			/* Use interval bisection for searching */
 #define EALF_CACHED 4			/* Attributes belonging to cached rta */
 #define EALF_INDEXED 8			/* Cache-private index precedes the list */
+#define EALF_SLAB 16			/* List and owning cached rta share a slab slot */
 
 struct rte_src *rt_find_source(struct proto *p, u64 id);
 struct rte_src *rt_get_source(struct proto *p, u64 id);
