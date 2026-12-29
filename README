@@ -75,10 +75,12 @@ with a 7/8 load limit and chained overflow at the budget. RTA_INDEX_SCALAR
 disables SSE2 group comparisons. RTA_INDEX_STATS adds diagnostic counters
 to 'show memory'. Run bash test/rta_index.sh to exercise the index variants.
 
-Only repairs of missing routes at the end of a Linux scan can use
-BIRD_NETLINK_BATCH (16, 32 or 64 messages, at most 64 KiB). Missing
-acknowledgements disable batching and trigger another scan. Normal route
-changes remain synchronous. Run python3 -B test/kernel_batch.py --bird ./bird
+Linux scan repairs and first installs on eligible empty static-to-kernel
+tables can use BIRD_NETLINK_BATCH (16, 32 or 64 messages, at most 64 KiB).
+Each request is matched to its acknowledgement before its sync bit is set.
+Missing acknowledgements disable batching and trigger another scan.
+Replacements and withdrawals drain pending installs first.
+Run python3 -B test/kernel_batch.py --bird ./bird
 in an isolated network namespace with the sibling BIRD2-Rust checkout.
 
 RT_FEED_PREFETCH=0 disables shared table-walk lookahead. With

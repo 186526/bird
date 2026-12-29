@@ -46,6 +46,9 @@
 #include "lib/string.h"
 #include "lib/alloca.h"
 #include "lib/hash.h"
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+#include "sysdep/unix/krt.h"
+#endif
 
 #include "static.h"
 
@@ -592,8 +595,15 @@ static_start(struct proto *P)
   if (P->main_channel->in_filter == FILTER_ACCEPT)
     fib_reserve_empty(&P->main_channel->table->fib, cf->networks);
 
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+  struct krt_proto *kernel = krt_static_begin(P->main_channel, cf->networks);
+#endif
   WALK_LIST(r, cf->routes)
     static_add_rte(p, r);
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+  if (kernel)
+    krt_static_end(kernel);
+#endif
 
   return PS_UP;
 }

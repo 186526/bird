@@ -1015,6 +1015,46 @@ krt_preexport(struct channel *C, rte *e)
   return 0;
 }
 
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+/* Only the synchronous initial walk of an empty, private static-to-kernel
+ * table can postpone ACKs without another consumer observing pending IDs. */
+struct krt_proto *
+krt_static_begin(struct channel *source, uint networks)
+{
+  rtable *table = source->table;
+  if (networks < BIRD_NETLINK_BATCH || table->fib.entries || !rt_is_ip(table) ||
+      source->damping || source->in_limit.action || source->rx_limit.action ||
+      table->hostcache || !EMPTY_LIST(table->subscribers) || !EMPTY_LIST(table->flowspec_links))
+    return NULL;
+
+  struct krt_proto *kernel = NULL;
+  struct channel *target;
+  node *item;
+  WALK_LIST2(target, item, table->channels, table_node)
+  {
+    if (target == source)
+      continue;
+    if (kernel || target->proto->proto != &proto_unix_kernel ||
+        target->out_limit.action || target->damping || target->out_table)
+      return NULL;
+    kernel = (struct krt_proto *) target->proto;
+  }
+  if (!kernel || !kernel->initialized || kernel->static_feed)
+    return NULL;
+  kernel->static_feed = 1;
+  return kernel;
+}
+
+void
+krt_static_end(struct krt_proto *kernel)
+{
+  kernel->static_feed = 0;
+  if (!krt_nl_finish(kernel, kernel->static_batch))
+    krt_scan_timer_kick(kernel);
+  kernel->static_batch = NULL;
+}
+#endif
+
 static void
 krt_rt_notify(struct proto *P, struct channel *ch UNUSED, net *net,
 	      rte *new, rte *old)
@@ -1036,6 +1076,18 @@ krt_rt_notify(struct proto *P, struct channel *ch UNUSED, net *net,
     return;
 #endif
 
+#if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
+  if (p->static_feed)
+  {
+    if (new && !old)
+    {
+      krt_nl_install(p, &p->static_batch, new);
+      return;
+    }
+    /* Replacements and withdrawals need the preceding add acknowledged. */
+    krt_static_end(p);
+  }
+#endif
   if (p->initialized)		/* Before first scan we don't touch the routes */
     krt_replace_rte(p, net, new, old);
 }

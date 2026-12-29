@@ -58,13 +58,19 @@ def validate(node, family):
     prefixes = [f"10.42.{index}.0/24" if family == 4 else f"2001:db8:{index:x}::/64"
                 for index in range(1, 136)]
     expected = set(prefixes)
-    node.start("new", config(family, prefixes))
-    node.lab.wait(lambda: installed(node, option) == expected, 10, "initial installation")
-    node.ip(option, "route", "flush", "proto", "bird")
+    rules = config(family, prefixes).replace("static models {", "static models { disabled;")
+    node.start("new", rules)
+    node.lab.wait(lambda: "Pruning inherited routes" in node.log(), 10, "initial scan")
     # Conflicting foreign routes cause EEXIST for just part of the batch.
     failed = set(prefixes[::17])
     for prefix in failed:
         node.ip(option, "route", "add", "blackhole", prefix, "proto", "static", "metric", "32")
+    node.cli("enable models")
+    node.lab.wait(lambda: installed(node, option) == expected - failed, 10, "partial initial installation")
+    errors = {net for net, lines in node.routes(f"table master{family}").items() if " !" in lines[0]}
+    if errors != failed:
+        raise RuntimeError(f"{option} unexpected initial errors: {errors ^ failed}")
+    node.ip(option, "route", "flush", "proto", "bird")
     check_scan(node, option, expected - failed, failed)
     node.ip(option, "route", "flush", "proto", "static")
     check_scan(node, option, expected, set())
