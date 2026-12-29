@@ -509,6 +509,36 @@ rip_receive_request(struct rip_proto *p, struct rip_iface *ifa, struct rip_packe
 }
 
 
+static inline void
+rip_prefetch_entry(struct fib *fib, struct fib_node *node)
+{
+  struct rip_entry *entry = fib_node_to_user(fib, node);
+  if (entry)
+  {
+    __builtin_prefetch(&entry->valid);
+    __builtin_prefetch(entry->n.addr);
+  }
+}
+
+/* Warm the following bucket heads before chasing their collision chains.
+ * Rebuild this window on each packet, as a send may yield to route updates. */
+static inline uint
+rip_prefetch_window(struct fib *fib, uint start)
+{
+  uint end = MIN(start + 12, fib->hash_size);
+  uint next = MIN(end + 12, fib->hash_size);
+  for (uint slot = end; slot < next; slot++)
+    rip_prefetch_entry(fib, fib->hash_table[slot]);
+
+  for (uint slot = start; slot < end; slot++)
+  {
+    struct fib_node *head = fib->hash_table[slot];
+    if (head)
+      rip_prefetch_entry(fib, head->next);
+  }
+  return end;
+}
+
 static int
 rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
 {
@@ -535,17 +565,12 @@ rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
     rip_fill_update_hdr(pkt, ifa->tx_flush, ifa->tx_seqnum);
   }
 
+  btime changed = ifa->tx_changed;
+  uint warm_end = (p->rtable.entries >= 4096) ? 0 : p->rtable.hash_size;
   FIB_ITERATE_START(&p->rtable, &ifa->tx_fit, struct rip_entry, en)
   {
-    if ((p->rtable.entries >= 4096) && (hpos_ + 8 < p->rtable.hash_size))
-    {
-      struct rip_entry *ahead = fib_node_to_user(&p->rtable, p->rtable.hash_table[hpos_ + 8]);
-      if (ahead)
-      {
-        __builtin_prefetch(ahead);
-        __builtin_prefetch(&ahead->n);
-      }
-    }
+    if (hpos_ >= warm_end)
+      warm_end = rip_prefetch_window(&p->rtable, hpos_);
 
     /* Dummy entries */
     if (!en->valid)
@@ -557,7 +582,7 @@ rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
       goto next_entry;
 
     /* Triggered updates */
-    if (en->changed < ifa->tx_changed)
+    if (changed && (en->changed < changed))
       goto next_entry;
 
     /* Not enough space for current entry */
