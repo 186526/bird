@@ -136,6 +136,14 @@ A suspended iterator stays on its node. The larger index may use four
 times as many buckets as a normal growth step until more prefixes arrive
 or the destination shrinks.
 
+Plain IPv4 and IPv6 BGP updates can prefetch candidate paths in parallel
+before processing the batch in wire order. This requires at least 4096
+networks, two routes per network on average and three decoded prefixes.
+For announcements the channel must also have imported at least seven
+eighths of the network count. A bucket collision redirects the hint to
+the next network. No path pointer survives the first update. Run
+obj/nest/rt-fib_test to check source replacement and withdrawal order.
+
 The routing thread keeps one empty route slot for the next temporary
 route after a replacement. Notifications finish and both references
 are released before the slot is cleared. Withdrawals return their

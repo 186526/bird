@@ -622,11 +622,54 @@ t_route_replace(void)
   return 1;
 }
 
+static int
+t_path_sources(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  struct rtable_config cfg = { .name = "paths", .addr_type = NET_IP4, .gc_threshold = 64 };
+  rtable *table = rt_setup(&root_pool, &cfg);
+  struct proto owner = { .name = "paths" };
+  struct channel channel = { .proto = &owner, .table = table, .channel_state = CS_UP };
+  struct rte_src sources[9] = {};
+  net_addr_union prefix;
+  net_fill_ip4(&prefix.n, ip4_from_u32(0xc0000200), 24);
+  rta key = { .source = RTS_STATIC, .dest = RTD_BLACKHOLE };
+  for (uint index = 0; index < ARRAY_SIZE(sources); index++)
+  {
+    struct rte_src *source = &sources[index];
+    source->proto = &owner;
+    source->global_id = index;
+    key.pref = index == 3 ? 50 : 100 + index;
+    rte_update2(&channel, &prefix.n, rte_get_temp(rta_lookup(&key), source), source);
+  }
+  net *network = net_find(table, &prefix.n);
+  bt_assert(network->routes->src == &sources[8]);
+  rte *tail = network->routes;
+  while (tail->next)
+    tail = tail->next;
+  bt_assert(tail->src == &sources[3]);
+  rte_update2(&channel, &prefix.n, NULL, &sources[8]);
+  bt_assert(network->routes->src == &sources[7]);
+  key.pref = 200;
+  rte_update2(&channel, &prefix.n, rte_get_temp(rta_lookup(&key), sources), sources);
+  bt_assert(network->routes->src == sources && table->rt_count == 8);
+  for (uint index = 0; index < 8; index++)
+  {
+    rte_update2(&channel, &prefix.n, NULL, &sources[index]);
+    bt_assert(!sources[index].uc);
+  }
+  bt_assert(!sources[8].uc && !table->rt_count && !channel.stats.imp_routes);
+  bt_bird_cleanup();
+  return 1;
+}
+
 int
 main(int argc, char *argv[])
 {
   bt_init(argc, argv);
   bt_test_suite(t_route_replace, "Reuse a replaced route across prefixes and sources");
+  bt_test_suite(t_path_sources, "Preserve path order and replace colliding sources");
   bt_test_suite(t_sparse_lengths, "Sparse IP and VPN prefix lengths");
   bt_test_suite(t_fib_reserve, "Reserve capacity and retain existing nodes");
   bt_test_suite(t_fib_feed, "Bound feed growth and retain suspended readers");

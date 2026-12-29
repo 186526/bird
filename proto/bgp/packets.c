@@ -1760,6 +1760,47 @@ bgp_peek_ip(net_addr_union *network, const byte *data, uint available, int ipv4)
   return bytes + 1;
 }
 
+/* Overlap the dependent reads of several candidate chains. Stop at the
+ * matching source, and cap work for tables with many ADD-PATH routes. */
+static void
+bgp_prefetch_paths(const struct bgp_parse_state *state, const net_addr_union *networks,
+                   const uint *slots, uint count)
+{
+  struct fib *table = &state->channel->c.table->fib;
+  rte *paths[CONFIG_FILTER_BATCH_WIDTH];
+  uint active = 0;
+  for (uint lane = 0; lane < count; lane++)
+  {
+    net *head = fib_node_to_user(table, table->hash_table[slots[lane]]);
+    if (!head)
+      continue;
+    if (!net_equal(head->n.addr, &networks[lane].n))
+      __builtin_prefetch(head->n.next);
+    else if (head->routes)
+    {
+      paths[active++] = head->routes;
+      __builtin_prefetch(head->routes);
+    }
+  }
+
+  for (uint depth = 0; active && depth < 7; depth++)
+  {
+    uint pending = 0;
+    for (uint lane = 0; lane < active; lane++)
+    {
+      rte *route = paths[lane];
+      if (route->src == state->last_src)
+        __builtin_prefetch(route->attrs);
+      else if (route->next)
+      {
+        paths[pending++] = route->next;
+        __builtin_prefetch(route->next);
+      }
+    }
+    active = pending;
+  }
+}
+
 /* Do not retain a FIB pointer across an update. An earlier operation
  * may delete a route, resize the table or change the next best path. */
 static inline uint
@@ -1786,11 +1827,16 @@ bgp_prefetch_ip(struct bgp_parse_state *state, const byte *data, uint length, rt
   }
   for (uint lane = 0; lane < count; lane++)
     __builtin_prefetch(table->hash_table[slots[lane]]);
-  for (uint lane = 0; lane < count; lane++)
-  {
-    net *head = fib_node_to_user(table, table->hash_table[slots[lane]]);
-    if (head) __builtin_prefetch(head->routes);
-  }
+  /* A new peer filling the table usually has no matching path yet. */
+  if ((count >= 3) && (channel->table->rt_count / 2 >= table->entries) &&
+      (!attrs || (channel->stats.imp_routes >= table->entries - table->entries / 8)))
+    bgp_prefetch_paths(state, networks, slots, count);
+  else
+    for (uint lane = 0; lane < count; lane++)
+    {
+      net *head = fib_node_to_user(table, table->hash_table[slots[lane]]);
+      if (head) __builtin_prefetch(head->routes);
+    }
   for (uint lane = 0; lane < count; lane++)
     bgp_rte_update(state, &networks[lane].n, 0, attrs);
   return used;
