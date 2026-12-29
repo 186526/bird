@@ -219,7 +219,7 @@ struct mrt_stream {
   struct mrt_append *pending;
   timer *retry;
   btime blocked_since, deadline;
-  uint written, examined;
+  uint written, examined, step_start;
   u32 timestamp;
   int error;
   net_addr_union prefix;
@@ -696,7 +696,7 @@ static int
 mrt_yield(struct mrt_stream *stream)
 {
 #ifdef CONFIG_MEMORY_OPTIMIZATIONS
-  if (mrt_buffer_pos(&stream->dump.buf) >= MRT_CHUNK)
+  if (mrt_buffer_pos(&stream->dump.buf) - stream->step_start >= MRT_CHUNK)
     return 1;
 #endif
 #ifdef CONFIG_CLI_SCHEDULING
@@ -903,6 +903,15 @@ mrt_table_dump_step(struct mrt_table_dump_state *s)
   /* current_real_time() is fixed for this event loop iteration. */
   stream->timestamp = current_real_time() TO_S;
   mrt_scan(stream);
+#if defined(CONFIG_AUX_WORKERS) && defined(CONFIG_MEMORY_OPTIMIZATIONS)
+  /* Coalesce small scans without moving the per-step record boundary. */
+  if (s->table_open && (mrt_buffer_pos(&s->buf) < MRT_CHUNK))
+  {
+    stream->step_start = mrt_buffer_pos(&s->buf);
+    return 0;
+  }
+  stream->step_start = 0;
+#endif
   mrt_flush_chunk(stream);
   return 0;
 }
