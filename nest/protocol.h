@@ -541,6 +541,8 @@ struct channel {
 
   struct event *feed_event;		/* Event responsible for feeding */
   struct fib_iterator feed_fit;		/* Routing table iterator used during feeding */
+  uint feed_end;                        /* Initial bound, later arrivals are notified live */
+  uint feed_slot;                       /* One-based index during an ordered feed */
   struct proto_stats stats;		/* Per-channel protocol statistics */
   u32 refeed_count;			/* Number of routes exported during refeed regardless of out_limit */
 

@@ -111,6 +111,7 @@
 #include "nest/roa-index.h"
 #include "nest/path-index.h"
 #include "nest/rt-prefetch.h"
+#include "nest/rt-order.h"
 #include "lib/hash.h"
 #include "lib/alloca.h"
 #include "lib/flowspec.h"
@@ -137,10 +138,13 @@ static void rt_kick_prune_timer(rtable *tab);
 
 
 static void
-net_init_with_trie(struct fib *f, void *N)
+net_init_indexed(struct fib *f, void *N)
 {
   rtable *tab = SKIP_BACK(rtable, fib, f);
   net *n = N;
+
+  if (tab->order)
+    rt_order_add(tab, n);
 
   if (tab->trie)
     trie_add_prefix(tab->trie, n->n.addr, n->n.addr->pxlen, n->n.addr->pxlen);
@@ -2374,12 +2378,20 @@ rt_setup(pool *pp, struct rtable_config *cf)
 
   fib_init(&t->fib, p, t->addr_type, sizeof(net), OFFSETOF(net, n), 0, NULL);
 
+#ifdef CONFIG_BGP_REORDERING
+  if (!cf->internal && net_val_match(t->addr_type, NB_IP))
+  {
+    rt_order_init(t);
+    t->fib.init = net_init_indexed;
+  }
+#endif
+
   if (cf->trie_used)
   {
     t->trie = f_new_trie(lp_new_default(p), 0);
     t->trie->ipv4 = net_val_match(t->addr_type, NB_IP4 | NB_VPN4 | NB_ROA4);
 
-    t->fib.init = net_init_with_trie;
+    t->fib.init = net_init_indexed;
   }
 
   init_list(&t->channels);
@@ -2422,6 +2434,66 @@ rt_init(void)
 }
 
 
+static inline int
+rt_prune_network(rtable *tab UNUSED, net *n, int *limit)
+{
+rescan:
+  if (*limit <= 0)
+    return 0;
+
+  for (rte *route = n->routes; route; route = route->next)
+  {
+    if (route->sender->flush_active || (route->flags & REF_DISCARD))
+    {
+#if defined(CONFIG_BGP_REORDERING) && defined(CONFIG_BGP)
+      /* Withdraw the winning path last when one peer owns several paths. */
+      if (route->sender->flush_active && (route->sender->proto->proto == &proto_bgp) &&
+          (tab->config->sorted || (route == n->routes)))
+        for (rte *candidate = route->next; candidate; candidate = candidate->next)
+          if (candidate->sender == route->sender)
+            route = candidate;
+#endif
+      rte_discard(route);
+    }
+    else if (route->flags & REF_MODIFY)
+      rte_modify(route);
+    else
+      continue;
+
+    (*limit)--;
+    goto rescan;
+  }
+
+  return 1;
+}
+
+static int
+rt_order_prune(rtable *table, int limit)
+{
+  struct rt_order *order = table->order;
+  for (; order->prune < order->prune_end; order->prune++)
+  {
+    net *network = rt_order_read(order, order->prune, 1);
+    if (!network)
+      continue;
+    if (!rt_prune_network(table, network, &limit))
+      return 0;
+    if (!network->routes)
+    {
+      rt_order_remove(order);
+      fib_delete(&table->fib, network);
+    }
+    else if (table->trie_new)
+    {
+      net_addr *addr = network->n.addr;
+      trie_add_prefix(table->trie_new, addr, addr->pxlen, addr->pxlen);
+      limit--;
+    }
+  }
+  rt_order_trim(order);
+  return 1;
+}
+
 /**
  * rt_prune_table - prune a routing table
  *
@@ -2456,12 +2528,33 @@ rt_prune_table(rtable *tab)
 
   if (tab->prune_state == 1)
   {
+    int limited = 0;
     /* Mark channels to flush */
     WALK_LIST2(c, n, tab->channels, table_node)
+    {
       if (c->channel_state == CS_FLUSHING)
-	c->flush_active = 1;
+        c->flush_active = 1;
+      if (c->out_limit.action)
+        limited = 1;
+      /* Pipe enforces its export limit as an import limit on the peer. */
+      if (c->proto->proto->class == PROTOCOL_PIPE)
+      {
+        struct channel *peer;
+        WALK_LIST(peer, c->proto->channels)
+          if (peer->in_limit.action)
+            limited = 1;
+      }
+    }
 
-    FIB_ITERATE_INIT(fit, &tab->fib);
+    if (tab->order)
+    {
+      tab->order->prune = 0;
+      tab->order->prune_end = tab->order->end;
+      tab->order->limited = limited;
+      tab->order->cleaning = 0;
+    }
+    if (!tab->order || limited)
+      FIB_ITERATE_INIT(fit, &tab->fib);
     tab->prune_state = 2;
 
     tab->gc_counter = 0;
@@ -2475,60 +2568,44 @@ rt_prune_table(rtable *tab)
     }
   }
 
+  if (tab->order && !tab->order->limited)
+  {
+    if (!rt_order_prune(tab, limit))
+    {
+      ev_schedule(tab->rt_event);
+      return;
+    }
+    goto complete;
+  }
+
+  if (tab->order && tab->order->cleaning)
+    goto cleanup;
+
 again:
   FIB_ITERATE_START(&tab->fib, fit, net, n)
     {
-      rte *e;
-
       if (!warm && (tab->fib.entries >= 4096))
         warm = rt_walk_prefetch(&tab->fib, n, hpos_, 1);
       if (warm)
         warm--;
 
-    rescan:
-      if (limit <= 0)
+      if (!rt_prune_network(tab, n, &limit))
       {
-	FIB_ITERATE_PUT(fit);
-	ev_schedule(tab->rt_event);
-	return;
+        FIB_ITERATE_PUT(fit);
+        ev_schedule(tab->rt_event);
+        return;
       }
 
-      for (e=n->routes; e; e=e->next)
+      if (!n->routes)
       {
-	if (e->sender->flush_active || (e->flags & REF_DISCARD))
-	  {
-#if defined(CONFIG_BGP_REORDERING) && defined(CONFIG_BGP)
-	    /* A flushing peer may own several ADD-PATH routes. Keep its
-	     * winning route until the last withdrawal in this network. */
-	    if (e->sender->flush_active && (e->sender->proto->proto == &proto_bgp) &&
-	        (tab->config->sorted || (e == n->routes)))
-	      for (rte *candidate = e->next; candidate; candidate = candidate->next)
-		if (candidate->sender == e->sender)
-		  e = candidate;
-#endif
-	    rte_discard(e);
-	    limit--;
-
-	    goto rescan;
-	  }
-
-	if (e->flags & REF_MODIFY)
-	  {
-	    rte_modify(e);
-	    limit--;
-
-	    goto rescan;
-	  }
+        if (!tab->order)
+        {
+          FIB_ITERATE_PUT(fit);
+          fib_delete(&tab->fib, n);
+          goto again;
+        }
       }
-
-      if (!n->routes)		/* Orphaned FIB entry */
-	{
-	  FIB_ITERATE_PUT(fit);
-	  fib_delete(&tab->fib, n);
-	  goto again;
-	}
-
-      if (tab->trie_new)
+      else if (tab->trie_new)
       {
 	trie_add_prefix(tab->trie_new, n->n.addr, n->n.addr->pxlen, n->n.addr->pxlen);
 	limit--;
@@ -2536,6 +2613,32 @@ again:
     }
   FIB_ITERATE_END;
 
+cleanup:
+  /* Export limits make the order of promotions observable. The ordinary
+   * iterator handled them above. Remove orphans through the slot directory
+   * so a suspended ordered feed cannot see a freed network. */
+  if (tab->order)
+  {
+    struct rt_order *order = tab->order;
+    order->cleaning = 1;
+    for (; order->prune < order->prune_end; order->prune++)
+    {
+      if (limit-- <= 0)
+      {
+        ev_schedule(tab->rt_event);
+        return;
+      }
+      net *network = *rt_order_slot(order, order->prune);
+      if (network && !network->routes)
+      {
+        rt_order_remove(order);
+        fib_delete(&tab->fib, network);
+      }
+    }
+    rt_order_trim(order);
+  }
+
+complete:
 #ifdef DEBUGGING
   fib_check(&tab->fib);
 #endif
@@ -3267,6 +3370,28 @@ rt_flush_feed(struct channel *channel, struct reload_batch *batch)
 }
 
 
+/* Reordering is limited to independent unicast exports. Channels with an
+ * export limit or policy still follow their ordinary FIB iterator. */
+static int
+rt_order_feed(struct channel *channel, uint budget)
+{
+  struct rt_order *order = channel->table->order;
+  channel->feed_active = 1;
+  while (channel->feed_slot && channel->feed_slot <= MIN(channel->feed_end, order->end) &&
+         channel->export_state == ES_FEEDING)
+  {
+    if (!budget--)
+      return 0;
+    net *network = rt_order_read(order, channel->feed_slot - 1, 0);
+    channel->feed_slot++;
+    if (network && rte_is_valid(network->routes))
+      do_feed_channel(channel, network, network->routes, 0);
+  }
+  channel->feed_slot = 0;
+  channel->feed_active = 0;
+  return 1;
+}
+
 /**
  * rt_feed_channel - advertise all routes to a channel
  * @c: channel to be fed
@@ -3285,6 +3410,17 @@ rt_feed_channel(struct channel *c)
   int batching = c->ra_mode == RA_OPTIMAL && !c->out_limit.action && rt_can_batch(c, c->out_filter);
 
   ASSERT(c->export_state == ES_FEEDING);
+
+  if (!c->feed_active && c->table->order && c->table->fib.entries >= 4096 &&
+      c->proto->proto->class == PROTOCOL_BGP && c->ra_mode == RA_OPTIMAL &&
+      !c->out_limit.action && !c->out_table && c->out_filter == FILTER_ACCEPT)
+  {
+    c->feed_end = c->table->order->end;
+    c->feed_slot = 1;
+  }
+
+  if (c->table->order && c->feed_slot)
+    return rt_order_feed(c, max_feed);
 
   uint warm = 0;
   if (!c->feed_active)
@@ -3368,7 +3504,10 @@ rt_feed_channel_abort(struct channel *c)
   if (c->feed_active)
     {
       /* Unlink the iterator */
-      fit_get(&c->table->fib, &c->feed_fit);
+      if (c->feed_slot)
+        c->feed_slot = 0;
+      else
+        fit_get(&c->table->fib, &c->feed_fit);
       c->feed_active = 0;
     }
 }
