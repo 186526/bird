@@ -1347,6 +1347,23 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
   uint scanned = 0;
 #endif
 
+  int new_ok = rte_is_ok(new);
+  int old_ok = 0;
+  /* A first route has no predecessor to unlink or compare. Protocol
+   * recalculation hooks and limits must still see the normal insertion. */
+  if (!old_best && new_ok && !c->rx_limit.action && !c->in_limit.action &&
+      !src->proto->rte_recalculate)
+  {
+    stats->imp_updates_accepted++;
+    stats->imp_routes++;
+    table->last_rt_change = new->lastmod = current_time();
+    new->next = NULL;
+    net->routes = new;
+    table->rt_count++;
+    new->id = hmap_alloc(&table->id_map);
+    goto announce;
+  }
+
   k = &net->routes;			/* Find and remove original route from the same protocol */
   while (old = *k)
     {
@@ -1414,8 +1431,7 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
       return;
     }
 
-  int new_ok = rte_is_ok(new);
-  int old_ok = rte_is_ok(old);
+  old_ok = rte_is_ok(old);
 
   struct channel_limit *l = &c->rx_limit;
   if (l->action && !old && new && !c->in_table)
@@ -1602,14 +1618,12 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
       new->lastmod = current_time();
 
       if (!old)
-        {
-	  new->id = hmap_first_zero(&table->id_map);
-	  hmap_set(&table->id_map, new->id);
-	}
+        new->id = hmap_alloc(&table->id_map);
       else
 	new->id = old->id;
     }
 
+announce:
   /* Log the route change */
   if ((c->debug & D_ROUTES) || (p->debug & D_ROUTES))
     {
