@@ -25,6 +25,20 @@ def expect(node, suite, routes):
                   f"{node.name} to receive {routes} MAC routes")
 
 
+def check_tunnel(node, suite, config, routes):
+    mac = suite.macs(min(routes, 2))[-1]
+
+    def translated(vni):
+        route = node.show(f"show route table t2 eth {mac} all")
+        return (f"via 192.0.2.1 on vx{vni} mpls 1" in route
+                and f"mpls_label: {vni}" in route)
+
+    for vni in (3, 2):
+        node.reconfigure(config.replace('tunnel device "vx2"', f'tunnel device "vx{vni}"'))
+        node.lab.wait(lambda: translated(vni), 30, f"MAC translation on vx{vni}")
+        expect(node, suite, routes)
+
+
 def check_reload(node, suite, config, routes):
     node.cli("enable s1")
     expect(node, suite, routes)
@@ -33,6 +47,8 @@ def check_reload(node, suite, config, routes):
     expect(node, suite, 0)
     node.reconfigure(active)
     expect(node, suite, routes)
+    if routes:
+        check_tunnel(node, suite, active, routes)
     node.cli("disable e1")
     node.lab.wait(lambda: suite.count(node, "t2") == 0, 30, "withdrawal including IMET")
     node.cli("enable e1")
@@ -45,7 +61,7 @@ def trial(lab, suite, routes):
     config = configuration(suite, routes)
     for name in lab.binaries:
         node = lab.node(name)
-        suite.make_bridges(node, 2)
+        suite.make_bridges(node, 3)
         node.start(name, config)
         lab.wait_up(node, "e1")
         lab.wait_up(node, "e2")

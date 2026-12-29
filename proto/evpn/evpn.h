@@ -57,11 +57,19 @@ struct evpn_vlan_config {
   u32 vid;
 };
 
+struct evpn_mac_cache {
+  struct rta *input;
+  struct rta *output;
+  vpn_rd rd;
+  u32 vni;
+};
+
 struct evpn_proto {
   struct proto p;
   struct channel *eth_channel;
   struct channel *evpn_channel;
   struct rta *mac_attrs;		/* Local MAC routes in the default VNI */
+  struct evpn_mac_cache received;
 
   struct iface *bridge_dev;		/* MAC-VRF */
 

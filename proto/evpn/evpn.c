@@ -178,8 +178,17 @@ evpn_get_encap(struct evpn_proto *p)
 }
 
 static void
+evpn_clear_received(struct evpn_mac_cache *cache)
+{
+  rta_free(cache->input);
+  rta_free(cache->output);
+  *cache = (struct evpn_mac_cache) {};
+}
+
+static void
 evpn_clear_mac_attrs(struct evpn_proto *p)
 {
+  evpn_clear_received(&p->received);
   rta_free(p->mac_attrs);
   p->mac_attrs = NULL;
 }
@@ -314,56 +323,87 @@ evpn_match_encap_by_ext_comms(struct evpn_proto *p, const struct adata *ad)
 #define BAD(msg, args...) \
   ({ log(L_ERR "%s: " msg, p->p.name, ## args); goto withdraw; })
 
+static int
+evpn_decode_mac(struct evpn_proto *p, const net_addr_evpn_mac *n0, const rta *input, rta *output)
+{
+  eattr *nh = ea_find(input->eattrs, EA_BGP_NEXT_HOP);
+  if (!nh)
+    BAD("Missing NEXT_HOP attribute in %N", n0);
+
+  eattr *ms = ea_find(input->eattrs, EA_BGP_MPLS_LABEL_STACK);
+  if (!ms)
+    BAD("Missing MPLS label stack in %N", n0);
+
+  const struct adata *ad = ea_get_adata(input->eattrs, EA_BGP_EXT_COMMUNITY);
+  struct evpn_encap *encap = evpn_match_encap_by_ext_comms(p, ad);
+
+  if (!encap)
+    BAD("No matching encapsulation found for %N", n0);
+
+  *output = (rta) {
+    .source = RTS_EVPN,
+    .scope = SCOPE_UNIVERSE,
+    .dest = RTD_UNICAST,
+    .pref = p->eth_channel->preference,
+    .nh.gw = *((ip_addr *) nh->u.ptr->data),
+    .nh.iface = encap->tunnel_dev,
+  };
+
+  output->nh.labels = MIN(ms->u.ptr->length / 4, MPLS_MAX_LABEL_STACK);
+  memcpy(output->nh.label, ms->u.ptr->data, output->nh.labels * 4);
+
+  return 1;
+
+withdraw:
+  return 0;
+}
+
 static void
 evpn_receive_mac(struct evpn_proto *p, const net_addr_evpn_mac *n0, rte *new)
 {
-  struct channel *c = p->eth_channel;
-  struct rte_src *s = rt_get_source(&p->p, rd_to_u64(n0->rd));
-  struct evpn_vlan *v = evpn_get_vlan_by_tag(p, n0->tag);
+  struct channel *channel = p->eth_channel;
+  struct rte_src *source = rt_get_source(&p->p, rd_to_u64(n0->rd));
+  struct evpn_vlan *vlan = evpn_get_vlan_by_tag(p, n0->tag);
+  net_addr *address = alloca(sizeof(net_addr_eth));
+  net_fill_eth(address, n0->mac, vlan->vid);
 
-  net_addr *n = alloca(sizeof(net_addr_eth));
-  net_fill_eth(n, n0->mac, v->vid);
+  if (!new || !rte_resolvable(new))
+    goto withdraw;
 
-  if (new && rte_resolvable(new))
-  {
-    eattr *nh = ea_find(new->attrs->eattrs, EA_BGP_NEXT_HOP);
-    if (!nh)
-      BAD("Missing NEXT_HOP attribute in %N", n0);
-
-    eattr *ms = ea_find(new->attrs->eattrs, EA_BGP_MPLS_LABEL_STACK);
-    if (!ms)
-      BAD("Missing MPLS label stack in %N", n0);
-
-    const struct adata *ad = ea_get_adata(new->attrs->eattrs, EA_BGP_EXT_COMMUNITY);
-    struct evpn_encap *encap = evpn_match_encap_by_ext_comms(p, ad);
-
-    if (!encap)
-      BAD("No matching encapsulation found for %N", n0);
-
-    rta *a = alloca(RTA_MAX_SIZE);
-    *a = (rta) {
-      .source = RTS_EVPN,
-      .scope = SCOPE_UNIVERSE,
-      .dest = RTD_UNICAST,
-      .pref = c->preference,
-      .nh.gw = *((ip_addr *) nh->u.ptr->data),
-      .nh.iface = encap->tunnel_dev,
-    };
-
-    a->nh.labels = MIN(ms->u.ptr->length / 4, MPLS_MAX_LABEL_STACK);
-    memcpy(a->nh.label, ms->u.ptr->data, a->nh.labels * 4);
-
-    /* Hack to handle src_vni in bridge code */
-    ea_set_attr_u32(&a->eattrs, tmp_linpool, EA_MPLS_LABEL, 0, EAF_TYPE_INT, v->vni);
-
-    rte *e = rte_get_temp(a, s);
-    rte_update2(c, n, e, s);
-  }
+  struct evpn_mac_cache *cache = &p->received;
+  rta *input = new->attrs;
+  bool cacheable = rta_is_cached(input) && !input->hostentry &&
+    !channel->in_filter && !channel->damping && !p->p.mpls_map;
+  rta *output;
+  if (cacheable && (input == cache->input) && (vlan->vni == cache->vni) &&
+      rd_equal(n0->rd, cache->rd))
+    output = rta_clone(cache->output);
   else
   {
-  withdraw:
-    rte_update2(c, n, NULL, s);
+    output = alloca(RTA_MAX_SIZE);
+    if (!evpn_decode_mac(p, n0, input, output))
+      goto withdraw;
+
+    /* The bridge uses this label as the source VNI. */
+    ea_set_attr_u32(&output->eattrs, tmp_linpool, EA_MPLS_LABEL, 0, EAF_TYPE_INT, vlan->vni);
+
+    if (cacheable)
+    {
+      /* Pin both identities before a nested notification can replace them. */
+      evpn_clear_received(cache);
+      cache->input = rta_clone(input);
+      cache->output = rta_lookup(output);
+      cache->rd = n0->rd;
+      cache->vni = vlan->vni;
+      output = rta_clone(cache->output);
+    }
   }
+
+  rte_update2(channel, address, rte_get_temp(output, source), source);
+  return;
+
+withdraw:
+  rte_update2(channel, address, NULL, source);
 }
 
 static void

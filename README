@@ -133,8 +133,11 @@ Run python3 -B test/prune_backup.py to check promotion across prune events.
 Pipe can keep a reference to cached attributes of simple nonrecursive routes.
 Pipe supplies the source capacity hint in both directions. Run
 python3 -B test/pipe_refs.py --large in an isolated network namespace.
-EVPN can reuse local MAC attributes
-within the default VNI. Check these paths with python3 -B test/pipe_refs.py
+EVPN can reuse local MAC attributes within the default VNI. Each
+receiver can also reuse its last translation for the same cached input
+attributes, route distinguisher and VNI when import policy, damping and
+MPLS mapping are absent. Reconfiguration and shutdown release both
+references. Check these paths with python3 -B test/pipe_refs.py
 and python3 -B test/evpn_mac.py --rust ../BIRD2-Rust ./bird.
 
 L3VPN supplies the same capacity hint for IP and VPN destinations.
