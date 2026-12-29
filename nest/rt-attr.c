@@ -1552,6 +1552,60 @@ rta_rebuild_index(void)
  * UPDATE should not evict the most recent normalized policy output. */
 static rta *last_edited;
 
+/* A single UPDATE can supply the same immutable input for many prefixes.
+ * Only the normalization result is reusable. Every policy still runs. */
+static struct {
+  rta *base, *result;
+  const eattr *values[2];
+  uint count;
+} edit_cache;
+
+static inline int
+same_edit(const eattr *edit, const eattr *cached)
+{
+  if ((edit->id != cached->id) || (edit->type != cached->type) ||
+      (edit->flags != cached->flags))
+    return 0;
+  return (edit->type & EAF_EMBEDDED) ? (edit->u.data == cached->u.data) :
+    adata_same(edit->u.ptr, cached->u.ptr);
+}
+
+rta *
+rta_apply_edits(rta *base, ea_list *pending, linpool *pool)
+{
+  ASSERT(base->cached);
+  const eattr *edits[2];
+  uint count = 0;
+  for (ea_list *part = pending; part != base->eattrs; part = part->next)
+  {
+    if (!part || count == ARRAY_SIZE(edits) || part->count != 1 || part->attrs[0].undef ||
+        !part->attrs[0].originated || (count && edits[0]->id == part->attrs[0].id))
+    {
+      count = 0;
+      break;
+    }
+    edits[count++] = part->attrs;
+  }
+
+  if (count && (edit_cache.base == base) && (edit_cache.count == count) &&
+      same_edit(edits[0], edit_cache.values[0]) &&
+      ((count == 1) || same_edit(edits[1], edit_cache.values[1])))
+    return rta_clone(edit_cache.result);
+
+  rta *copy = rta_do_cow(base, pool);
+  copy->eattrs = pending;
+  rta *result = rta_lookup(copy);
+  if (count)
+  {
+    edit_cache.base = base;
+    edit_cache.result = result;
+    edit_cache.count = count;
+    for (uint pos = 0; pos < count; pos++)
+      edit_cache.values[pos] = ea_find(result->eattrs, edits[pos]->id);
+  }
+  return result;
+}
+
 static inline rta *
 rta_remember(rta *attrs, int edited)
 {
@@ -1628,6 +1682,8 @@ rta__free(rta *a)
   ASSERT(rta_cache_count && a->cached);
   if (last_edited == a)
     last_edited = NULL;
+  if ((edit_cache.base == a) || (edit_cache.result == a))
+    edit_cache = (typeof(edit_cache)) {};
   rta_cache_count--;
 #ifdef RTA_INDEX_SWISS
   if (rta_control)
@@ -1748,6 +1804,7 @@ void
 rta_init(void)
 {
   last_edited = NULL;
+  edit_cache = (typeof(edit_cache)) {};
   rta_pool = rp_new(&root_pool, "Attributes");
 
   rta_slab_[0] = sl_new(rta_pool, sizeof(rta));

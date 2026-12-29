@@ -51,6 +51,33 @@ check_edits(void)
 }
 
 static void
+check_pending(void)
+{
+  linpool *pool = lp_new(&root_pool);
+  rta *base = get_attribute(1, 0);
+  ea_list *pending = base->eattrs;
+  eattr *metric = ea_set_attr(&pending, pool, EA_GEN_IGP_METRIC, 0, EAF_TYPE_INT, 42);
+  metric->originated = metric->fresh = 1;
+  rta *first = rta_apply_edits(base, pending, pool);
+  assert(first == edit_cache.result && !first->eattrs->attrs[0].originated);
+  rta *same = rta_apply_edits(base, pending, pool);
+  assert(first == same && same->uc == 2);
+  rta_free(same);
+  metric->u.data = 43;
+  rta *other = rta_apply_edits(base, pending, pool);
+  assert(other != first && other->eattrs->attrs[0].u.data == 43);
+  rta_free(first);
+  rta_free(other);
+  assert(!edit_cache.base && !edit_cache.result);
+  other = rta_apply_edits(base, pending, pool);
+  rta_free(base);
+  assert(!edit_cache.base && !edit_cache.result);
+  rta_free(other);
+  rfree(pool);
+  assert(!rta_cache_count);
+}
+
+static void
 check_collisions(void)
 {
   rta *entries[24];
@@ -141,6 +168,7 @@ main(void)
   log_switch(1, NULL, NULL);
   rta_init();
   check_edits();
+  check_pending();
   check_collisions();
   check_resize();
   check_churn();

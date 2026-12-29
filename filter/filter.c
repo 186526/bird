@@ -467,7 +467,16 @@ f_run_args(const struct filter *filter, struct rte **rte, struct linpool *tmp_po
     interpret(&filter_state, filter->root, argc, argv, NULL) : result;
 
   if (filter_state.pending && (fret == F_ACCEPT || !(flags & FF_DISCARD_REJECT)))
-    f_rta_cow(&filter_state);
+  {
+    if (!rte_cow && !filter_state.old_rta)
+    {
+      rta *base = (*rte)->attrs;
+      (*rte)->attrs = rta_apply_edits(base, filter_state.pending, tmp_pool);
+      rta_free(base);
+    }
+    else
+      f_rta_cow(&filter_state);
+  }
 
   if (filter_state.old_rta) {
     /*
