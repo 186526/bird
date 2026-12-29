@@ -119,7 +119,11 @@ cli_alloc_out(cli *c, int size)
 void
 cli_vprintf(cli *c, int code, const char *msg, va_list args)
 {
-  byte buf[CLI_LINE_SIZE];
+  byte scratch[CLI_LINE_SIZE];
+  struct cli_out *out = c->tx_write;
+  /* Commit a line only after formatting succeeds. Near a block boundary,
+   * use the exact size so even short lines can fill the remaining space. */
+  byte *buf = (out && (out->end - out->wpos >= CLI_LINE_SIZE)) ? out->wpos : scratch;
   int cd = code;
   int errcode;
   int size, cnt;
@@ -128,7 +132,10 @@ cli_vprintf(cli *c, int code, const char *msg, va_list args)
     {
       cd = -cd;
       if (cd == c->last_reply)
-	size = bsprintf(buf, " ");
+	{
+	  buf[0] = ' ';
+	  size = 1;
+	}
       else
 	size = bsprintf(buf, "%04d-", cd);
       errcode = -8000;
@@ -146,7 +153,7 @@ cli_vprintf(cli *c, int code, const char *msg, va_list args)
     }
 
   c->last_reply = cd;
-  cnt = bvsnprintf(buf+size, sizeof(buf)-size-1, msg, args);
+  cnt = bvsnprintf(buf+size, CLI_LINE_SIZE-size-1, msg, args);
   if (cnt < 0)
     {
       cli_printf(c, errcode, "<line overflow>");
@@ -154,7 +161,10 @@ cli_vprintf(cli *c, int code, const char *msg, va_list args)
     }
   size += cnt;
   buf[size++] = '\n';
-  memcpy(cli_alloc_out(c, size), buf, size);
+  if (buf == scratch)
+    memcpy(cli_alloc_out(c, size), buf, size);
+  else
+    out->wpos += size;
 }
 
 static void
