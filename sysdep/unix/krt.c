@@ -398,6 +398,11 @@ krt_learn_prune(struct krt_proto *p)
 
   KRT_TRACE(p, D_EVENTS, "Pruning inherited routes");
 
+  struct channel *channel = p->p.main_channel;
+  if (!p->initialized && channel->in_filter == FILTER_ACCEPT &&
+      !channel->in_limit.action && !channel->rx_limit.action)
+    fib_reserve_empty(&channel->table->fib, fib->entries);
+
   FIB_ITERATE_INIT(&fit, fib);
 again:
   FIB_ITERATE_START(fib, &fit, net, n)
@@ -408,6 +413,16 @@ again:
 	warm = rt_feed_prefetch(fib, n, hpos_);
       if (warm)
 	warm--;
+
+      rte *only = n->routes;
+      if (only && !only->next && (only->pflags & KRT_REF_SEEN))
+      {
+        bool announce = p->reload || !(only->pflags & KRT_REF_BEST);
+        only->pflags = (only->pflags & ~KRT_REF_SEEN) | KRT_REF_BEST;
+        if (announce)
+          krt_learn_announce_update(p, only);
+        goto next_network;
+      }
 
       /*
        * Note that old_best may be NULL even if there was an old best route in
@@ -463,6 +478,7 @@ again:
 	}
       else
 	DBG("%I/%d: uptodate (metric=%d)\n", n->n.prefix, n->n.pxlen, krt_metric(best));
+next_network: ;
     }
   FIB_ITERATE_END;
 

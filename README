@@ -114,6 +114,11 @@ Replacements and withdrawals drain pending installs first.
 Run python3 -B test/kernel_batch.py --bird ./bird
 in an isolated network namespace with the sibling BIRD2-Rust checkout.
 
+An unlimited, unfiltered first kernel import reserves space on an empty
+destination table. A single learned path seen in a scan needs no metric
+selection. A reload still reimports it. Check with python3 -B
+test/kernel_learn.py in an isolated Linux network namespace.
+
 Without a trie, IP and VPN longest-prefix searches skip lengths never
 inserted since the table was empty. Run obj/nest/rt-fib_test to check
 fallback through filtered routes and withdrawals.
