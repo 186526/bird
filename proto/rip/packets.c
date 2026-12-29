@@ -539,6 +539,78 @@ rip_prefetch_window(struct fib *fib, uint start)
   return end;
 }
 
+/* Keep the original packet boundaries. The iterator is still linked at
+ * each yield, so invalidation can resume the regular walk mid-session. */
+struct rip_saved_response
+{
+  struct fib_node *resume;
+  uint length;
+};
+
+static void
+rip_begin_responses(struct rip_proto *proto, struct rip_iface *iface)
+{
+  struct rip_update_cache *cache = &iface->updates;
+  cache->active = rip_is_ng(proto) && !iface->tx_changed &&
+    !iface->cf->demand_circuit && !iface->cf->auth_type && proto->rtable.entries >= 4096;
+  if (!cache->active)
+    return;
+
+  if (!cache->packets.data)
+    BUFFER_INIT(cache->packets, proto->p.pool, 4096);
+  if (cache->version != proto->export_version)
+    BUFFER_FLUSH(cache->packets);
+  cache->version = proto->export_version;
+  cache->offset = 0;
+}
+
+static uint
+rip_restore_response(struct rip_proto *proto, struct rip_iface *iface, struct rip_packet *packet)
+{
+  struct rip_update_cache *cache = &iface->updates;
+  if (cache->version != proto->export_version)
+    cache->active = 0;
+  if (!cache->active || cache->offset == cache->packets.used)
+    return 0;
+
+  struct rip_saved_response saved;
+  const byte *source = cache->packets.data + cache->offset;
+  memcpy(&saved, source, sizeof(saved));
+  memcpy(packet, source + sizeof(saved), saved.length);
+  cache->offset += sizeof(saved) + saved.length;
+  FIB_ITERATE_UNLINK(&iface->tx_fit, &proto->rtable);
+  if (saved.resume)
+    fit_put(&iface->tx_fit, saved.resume);
+  else
+    FIB_ITERATE_PUT_END(&iface->tx_fit);
+  return saved.length;
+}
+
+static void
+rip_save_response(struct rip_iface *iface, const struct rip_packet *packet, uint length)
+{
+  struct rip_update_cache *cache = &iface->updates;
+  struct rip_saved_response saved = { .resume = iface->tx_fit.node, .length = length };
+  uint bytes = sizeof(saved) + length;
+  if (cache->offset + bytes > (1u << 20))
+  {
+    cache->active = 0;
+    return;
+  }
+
+  byte *target = BUFFER_INC(cache->packets, bytes);
+  memcpy(target, &saved, sizeof(saved));
+  memcpy(target + sizeof(saved), packet, length);
+  cache->offset += bytes;
+}
+
+static inline int
+rip_transmit_response(struct rip_proto *p, struct rip_iface *ifa, struct rip_packet *packet, uint length)
+{
+  TRACE(D_PACKETS, "Sending response via %s", ifa->iface->name);
+  return rip_send_to(p, ifa, packet, length, ifa->tx_addr);
+}
+
 static int
 rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
 {
@@ -550,6 +622,10 @@ rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
     return 0;
 
   struct rip_packet *pkt = rip_tx_buffer(ifa);
+  uint restored = rip_restore_response(p, ifa, pkt);
+  if (restored)
+    return rip_transmit_response(p, ifa, pkt, restored);
+
   byte *pos = (byte *) pkt + rip_pkt_hdrlen(ifa);
   byte *max = (byte *) pkt + ifa->tx_plen -
     (rip_is_v2(p) ? RIP_BLOCK_LENGTH : 2*RIP_BLOCK_LENGTH);
@@ -577,9 +653,13 @@ rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
       goto next_entry;
 
     /* Stale entries that should be removed */
-    if ((en->valid == RIP_ENTRY_STALE) &&
-	((en->changed + ifa->cf->garbage_time) <= now_))
-      goto next_entry;
+    if (en->valid == RIP_ENTRY_STALE)
+    {
+      /* Subsequent announcements depend on the current interface time. */
+      ifa->updates.active = 0;
+      if ((en->changed + ifa->cf->garbage_time) <= now_)
+        goto next_entry;
+    }
 
     /* Triggered updates */
     if (changed && (en->changed < changed))
@@ -663,6 +743,9 @@ rip_send_response(struct rip_proto *p, struct rip_iface *ifa)
 
 send_pkt:
 
+  if (ifa->updates.active)
+    rip_save_response(ifa, pkt, pos - (byte *) pkt);
+
   /* Waiting for ack or timeout */
   if (ifa->cf->demand_circuit)
   {
@@ -670,8 +753,7 @@ send_pkt:
     rip_kick_rxmt_timer(ifa);
   }
 
-  TRACE(D_PACKETS, "Sending response via %s", ifa->iface->name);
-  return rip_send_to(p, ifa, pkt, pos - (byte *) pkt, ifa->tx_addr);
+  return rip_transmit_response(p, ifa, pkt, pos - (byte *) pkt);
 }
 
 /**
@@ -698,6 +780,7 @@ rip_send_table(struct rip_proto *p, struct rip_iface *ifa, ip_addr addr, btime c
   ifa->tx_active = 1;
   ifa->tx_addr = addr;
   ifa->tx_changed = changed;
+  rip_begin_responses(p, ifa);
   FIB_ITERATE_INIT(&ifa->tx_fit, &p->rtable);
   FIB_ITERATE_INIT(&ifa->tx_done, &p->rtable);
 

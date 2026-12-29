@@ -21,6 +21,7 @@
 #include "nest/locks.h"
 #include "nest/bfd.h"
 #include "lib/lists.h"
+#include "lib/buffer.h"
 #include "lib/resource.h"
 #include "lib/socket.h"
 #include "lib/string.h"
@@ -91,6 +92,7 @@ struct rip_proto
 {
   struct proto p;
   struct fib rtable;			/* Internal routing table */
+  u64 export_version;			/* Changes to wire data or FIB order */
   list iface_list;			/* List of interfaces (struct rip_iface) */
   slab *rte_slab;			/* Slab for internal routes (struct rip_rte) */
   timer *timer;				/* Main protocol timer */
@@ -103,6 +105,14 @@ struct rip_proto
 
   struct tbf log_pkt_tbf;		/* TBF for packet messages */
   struct tbf log_rte_tbf;		/* TBF for RTE messages */
+};
+
+struct rip_update_cache
+{
+  BUFFER_(byte) packets;
+  u64 version;
+  uint offset;
+  int active;
 };
 
 struct rip_iface
@@ -135,6 +145,7 @@ struct rip_iface
   btime tx_changed;			/* Minimal changed time for triggered update */
   struct fib_iterator tx_fit;		/* FIB iterator in RIP routing table (p.rtable) */
   struct fib_iterator tx_done;		/* FIB iterator for acked routes (p.rtable) */
+  struct rip_update_cache updates;
 
   /* Update message */
   u8 tx_pending;
@@ -204,6 +215,27 @@ static inline int rip_is_v2(struct rip_proto *p)
 
 static inline int rip_is_ng(struct rip_proto *p)
 { return ! p->rip2; }
+
+static inline void
+rip_table_insert(struct fib *table, void *entry UNUSED)
+{
+  struct rip_proto *proto = SKIP_BACK(struct rip_proto, rtable, table);
+  proto->export_version++;
+}
+
+static inline void
+rip_table_delete(struct rip_proto *proto, struct rip_entry *entry)
+{
+  proto->export_version++;
+  fib_delete(&proto->rtable, entry);
+}
+
+static inline void
+rip_invalidate_responses(struct rip_iface *iface)
+{
+  iface->updates.active = 0;
+  BUFFER_FLUSH(iface->updates.packets);
+}
 
 static inline void
 rip_reset_tx_session(struct rip_proto *p, struct rip_iface *ifa)

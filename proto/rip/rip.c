@@ -395,6 +395,8 @@ rip_rt_notify(struct proto *P, struct channel *ch UNUSED, struct network *net, s
     en->next_hop = IPA_NONE;
   }
 
+  /* A tag or next hop change also invalidates a periodic response. */
+  p->export_version++;
   /* Activate triggered updates */
   if (en->metric != old_metric)
   {
@@ -628,6 +630,7 @@ rip_iface_update_state(struct rip_iface *ifa)
 static void
 rip_iface_update_buffers(struct rip_iface *ifa)
 {
+  rip_invalidate_responses(ifa);
   if (!ifa->sk)
     return;
 
@@ -741,6 +744,8 @@ rip_remove_iface(struct rip_proto *p, struct rip_iface *ifa)
   rfree(ifa->lock);
   rfree(ifa->timer);
 
+  if (ifa->updates.packets.data)
+    mb_free(ifa->updates.packets.data);
   mb_free(ifa);
 }
 
@@ -964,7 +969,7 @@ rip_timer(timer *t)
     if (!en->valid && !en->routes)
     {
       FIB_ITERATE_PUT(&fit);
-      fib_delete(&p->rtable, en);
+      rip_table_delete(p, en);
       goto loop;
     }
   }
@@ -1152,7 +1157,7 @@ rip_start(struct proto *P)
 
   init_list(&p->iface_list);
   fib_init(&p->rtable, P->pool, cf->rip2 ? NET_IP4 : NET_IP6,
-	   sizeof(struct rip_entry), OFFSETOF(struct rip_entry, n), 0, NULL);
+	   sizeof(struct rip_entry), OFFSETOF(struct rip_entry, n), 0, rip_table_insert);
   p->rte_slab = sl_new(P->pool, sizeof(struct rip_rte));
   p->timer = tm_new_init(P->pool, rip_timer, p, 0, 0);
 

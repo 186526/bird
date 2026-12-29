@@ -108,6 +108,12 @@ Hierarchical bitmaps remember the lowest word that can contain a free ID.
 Clearing a lower bit moves the search back to that word. Run
 `make obj/lib/bitmap_test && obj/lib/bitmap_test' to check reuse and growth.
 
+For complete RIPng updates of at least 4096 table entries, each interface
+can retain up to 1 MiB of packet records plus allocation slack. Changes to
+routes, interface configuration or packet size invalidate reuse. Triggered,
+authenticated and demand updates use the regular walk. Run bash
+test/rip_update.sh to check packet boundaries and iterator invalidation.
+
 Grouped BGP refresh experiment
 ==============================
 
