@@ -95,6 +95,7 @@ static inline struct fib_node * fib_user_to_node(struct fib *f, void *e)
 { return e ? (void *) ((char *) e + f->node_offset) : NULL; }
 
 void fib_init(struct fib *f, pool *p, uint addr_type, uint node_size, uint node_offset, uint hash_order, fib_init_fn init);
+void fib_reserve(struct fib *fib, uint networks);
 void fib_reserve_empty(struct fib *fib, uint networks);
 
 /* The next insertion may merge two growth steps. A filtered update or a

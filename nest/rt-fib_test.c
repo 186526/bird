@@ -401,6 +401,12 @@ t_fib_reserve(void)
   void *node = fib_get(&table, (net_addr *) &key);
   fib_reserve_empty(&table, 500000);
   bt_assert(table.hash_size == reserved && fib_find(&table, (net_addr *) &key) == node);
+  struct fib_iterator cursor;
+  fit_init(&cursor, &table);
+  fib_reserve(&table, 500000);
+  bt_assert(table.entries_max >= 500000 && table.entries == 1);
+  bt_assert(fit_get(&table, &cursor) == fib_user_to_node(&table, node));
+  bt_assert(fib_find(&table, (net_addr *) &key) == node);
   fib_free(&table);
   rfree(storage);
   bt_bird_cleanup();
@@ -474,7 +480,7 @@ main(int argc, char *argv[])
 {
   bt_init(argc, argv);
   bt_test_suite(t_sparse_lengths, "Sparse IP and VPN prefix lengths");
-  bt_test_suite(t_fib_reserve, "Reserve only empty tables");
+  bt_test_suite(t_fib_reserve, "Reserve capacity and retain existing nodes");
   bt_test_suite(t_fib_feed, "Bound feed growth and retain suspended readers");
 
   bt_test_suite(t_match_random_net, "Testing random prefix matching");

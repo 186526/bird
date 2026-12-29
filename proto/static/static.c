@@ -593,7 +593,14 @@ static_start(struct proto *P)
   proto_notify_state(P, PS_UP);
 
   if (P->main_channel->in_filter == FILTER_ACCEPT)
-    fib_reserve_empty(&P->main_channel->table->fib, cf->networks);
+  {
+    struct fib *table = &P->main_channel->table->fib;
+    /* A bridge can already have a multicast destination from EVPN. */
+    if (table->addr_type == NET_ETH)
+      fib_reserve(table, cf->networks);
+    else
+      fib_reserve_empty(table, cf->networks);
+  }
 
 #if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
   struct krt_proto *kernel = krt_static_begin(P->main_channel, cf->networks);

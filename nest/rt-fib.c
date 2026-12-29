@@ -253,19 +253,32 @@ fib_grow(struct fib *table)
 /* Skip intermediate table copies for a known initial load. Follow normal
  * growth thresholds so the final bucket layout stays the same. */
 void
-fib_reserve_empty(struct fib *fib, uint networks)
+fib_reserve(struct fib *fib, uint networks)
 {
-  if (fib->entries || (fib->hash_order >= HASH_HI_MAX) || (networks <= fib->entries_max + 1u))
+  if ((fib->hash_order >= HASH_HI_MAX) || (networks <= fib->entries_max + 1u))
     return;
 
   uint order = fib->hash_order;
   while ((order < HASH_HI_MAX) && (networks > ((1u << order) HASH_HI_MARK) + 1))
     order = MIN(order + (order < 12 ? 1 : HASH_HI_STEP), HASH_HI_MAX);
 
+  if (fib->entries)
+  {
+    fib_rehash(fib, order - fib->hash_order);
+    return;
+  }
+
   fib_ht_free(fib->hash_table);
   fib->hash_order = order;
   fib_ht_alloc(fib);
   memset(fib->hash_table, 0, fib->hash_size * sizeof(*fib->hash_table));
+}
+
+void
+fib_reserve_empty(struct fib *fib, uint networks)
+{
+  if (!fib->entries)
+    fib_reserve(fib, networks);
 }
 
 #define CAST(t) (const net_addr_##t *)
