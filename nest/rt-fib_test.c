@@ -375,6 +375,60 @@ t_fib_head_delete(void)
   return 1;
 }
 
+/* Pick two hash ranges in each of buckets 1, 2 and 3 at order 12.
+ * All six keys land in bucket zero at order 10. */
+static void
+fill_merge_keys(net_addr_ip4 keys[8])
+{
+  uint found = 0;
+  for (uint id = 1; (id < 65536) && (found != 0xfc); id++)
+  {
+    net_addr_ip4 addr = NET_ADDR_IP4(ip4_from_u32(id), 32);
+    uint group = net_hash_ip4(&addr) >> 19;
+    if ((group >= 2) && (group < 8))
+    {
+      keys[group] = addr;
+      found |= 1u << group;
+    }
+  }
+  bt_assert(found == 0xfc);
+}
+
+static int
+t_fib_merge_chains(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  pool *storage = rp_new(&root_pool, "FIB merge");
+  struct fib table;
+  fib_init(&table, storage, NET_IP4, sizeof(struct test_node), OFFSETOF(struct test_node, n), 10, NULL);
+  fib_reserve_empty(&table, 5000);
+  bt_assert(table.hash_order == 12);
+
+  net_addr_ip4 keys[8] = {};
+  fill_merge_keys(keys);
+  struct test_node *routes[8];
+  for (uint pos = 2; pos < ARRAY_SIZE(keys); pos++)
+    routes[pos] = fib_get(&table, (net_addr *) &keys[pos]);
+
+  struct fib_iterator cursor;
+  fit_init(&cursor, &table);
+  /* Deleting the head leaves a stale bound and moves the reader. */
+  fib_delete(&table, routes[2]);
+  bt_assert(table.hash_order == 10 && table.entries == 5);
+  bt_assert(fit_get(&table, &cursor) == &routes[3]->n && cursor.hash == 0);
+  routes[2] = fib_get(&table, (net_addr *) &keys[2]);
+  for (uint pos = 2; pos < ARRAY_SIZE(keys); pos++)
+  {
+    bt_assert(fib_get(&table, (net_addr *) &keys[pos]) == routes[pos]);
+    bt_assert(routes[pos]->n.next == ((pos == 7) ? NULL : &routes[pos + 1]->n));
+  }
+  bt_assert(table.entries == 6);
+  rfree(storage);
+  bt_bird_cleanup();
+  return 1;
+}
+
 static int
 t_sparse_lengths(void)
 {
@@ -523,6 +577,7 @@ main(int argc, char *argv[])
   bt_test_suite(t_evpn_node_sizes, "Mix short and long EVPN keys across the slab boundary");
   bt_test_suite(t_vpn_rehash, "VPN FIB grows and shrinks without changing lookup or walk order");
   bt_test_suite(t_fib_head_delete, "FIB insertion after deleting the smallest hash in a bucket");
+  bt_test_suite(t_fib_merge_chains, "Shrink adjacent chains with a suspended reader and a stale bound");
 
   // bt_test_suite(t_bench_fib_datasets, "Benchmark FIB from datasets by random subset of nets");
 

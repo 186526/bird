@@ -186,6 +186,47 @@ fib_init(struct fib *f, pool *p, uint addr_type, uint node_size, uint node_offse
   memset(f->prefix_lengths, 0, sizeof(f->prefix_lengths));
 }
 
+/* Adjacent buckets already cover disjoint, ascending hash ranges. Only
+ * follow a chain to its tail when another nonempty chain follows it. */
+static void
+fib_shrink(struct fib *table)
+{
+  const uint width = 1u << HASH_LO_STEP;
+  struct fib_node **old = table->hash_table;
+  const byte *bounds = fib_bounds(table);
+  table->hash_order -= HASH_LO_STEP;
+  fib_ht_alloc(table);
+
+  for (uint index = 0; index < table->hash_size; index++)
+  {
+    uint start = index * width;
+    struct fib_node *head = NULL;
+    uint bound = 0;
+    for (uint offset = width; offset--;)
+    {
+      struct fib_node *chain = old[start + offset];
+      if (!chain)
+        continue;
+
+      if (head)
+      {
+        struct fib_node *tail = chain;
+        while (tail->next)
+          tail = tail->next;
+        tail->next = head;
+      }
+
+      head = chain;
+      /* The discarded bucket bits become the high bits of the tag.
+       * A stale lower bound remains conservative after the shift. */
+      bound = ((offset << 8) | bounds[start + offset]) >> HASH_LO_STEP;
+    }
+    table->hash_table[index] = head;
+    fib_bounds(table)[index] = bound;
+  }
+  fib_ht_free(old);
+}
+
 static void
 fib_rehash(struct fib *f, int step)
 {
@@ -559,7 +600,7 @@ fib_delete(struct fib *f, void *E)
 	    mb_free(E);
 
 	  if (f->entries-- < f->entries_min)
-	    fib_rehash(f, -HASH_LO_STEP);
+	    fib_shrink(f);
 	  if (!f->entries)
 	    memset(f->prefix_lengths, 0, sizeof(f->prefix_lengths));
 	  return;
@@ -823,10 +864,10 @@ int main(void)
   fit_init(&i, &f);
   dump("iter init");
 
-  fib_rehash(&f, 1);
+  fib_rehash(&f, HASH_LO_STEP);
   dump("rehash up");
 
-  fib_rehash(&f, -1);
+  fib_shrink(&f);
   dump("rehash down");
 
 next:
