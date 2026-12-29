@@ -82,7 +82,8 @@
  * +------------+--------+---------+-----------+----------+-----------+
  *
  * Table size	shows how many slots are in FIB table.
- * Memory	shows how much memory is eaten by FIB table.
+ * Memory	shows the bucket pointers on 64-bit systems. Add one byte
+ *		per bucket for the hash lower bounds.
  * Min cnt	minimal number of nets in table of given size
  * Max cnt	maximal number of nets in table of given size
  * net + rte	memory eaten by 1 net and one route in it for min cnt and max cnt
@@ -108,6 +109,21 @@
 #define HASH_LO_MIN 10
 
 
+/* A byte per bucket gives a lower bound on its first hash, comparing the
+ * eight bits after the bucket index. Deleting the head can only increase
+ * the minimum, so a stale bound merely causes an extra chain lookup. */
+static inline byte *
+fib_bounds(struct fib *fib)
+{
+  return (byte *) (fib->hash_table + fib->hash_size);
+}
+
+static inline byte
+fib_tag(const struct fib *fib, u32 hash)
+{
+  return (hash << fib->hash_order) >> 24;
+}
+
 static void
 fib_ht_alloc(struct fib *f)
 {
@@ -123,7 +139,8 @@ fib_ht_alloc(struct fib *f)
     f->entries_min = f->hash_size HASH_LO_MARK;
   DBG("Allocating FIB hash of order %d: %d entries, %d low, %d high\n",
       f->hash_order, f->hash_size, f->entries_min, f->entries_max);
-  f->hash_table = mb_alloc(f->fib_pool, f->hash_size * sizeof(struct fib_node *));
+  f->hash_table = mb_alloc(f->fib_pool, f->hash_size * (sizeof(struct fib_node *) + 1));
+  memset(fib_bounds(f), 0, f->hash_size);
 }
 
 static inline void
@@ -132,8 +149,6 @@ fib_ht_free(struct fib_node **h)
   mb_free(h);
 }
 
-
-static inline u32 fib_hash(struct fib *f, const net_addr *a);
 
 /**
  * fib_init - initialize a new FIB
@@ -159,7 +174,7 @@ fib_init(struct fib *f, pool *p, uint addr_type, uint node_size, uint node_offse
   f->addr_type = addr_type;
   f->node_size = node_size;
   f->node_offset = node_offset;
-  f->hash_order = hash_order;
+  f->hash_order = MIN(hash_order, HASH_HI_MAX);
   fib_ht_alloc(f);
   bzero(f->hash_table, f->hash_size * sizeof(struct fib_node *));
   f->entries = 0;
@@ -192,13 +207,16 @@ fib_rehash(struct fib *f, int step)
       while (e = x)
 	{
 	  x = e->next;
-	  nh = fib_hash(f, e->addr);
+	  u32 hash = net_hash(e->addr);
+	  nh = hash >> f->hash_shift;
 	  while (nh > ni)
 	    {
 	      *t = NULL;
 	      ni++;
 	      t = ++n;
 	    }
+	  if (t == n)
+	    fib_bounds(f)[ni] = fib_tag(f, hash);
 	  *t = e;
 	  t = &e->next;
 	}
@@ -279,7 +297,16 @@ fib_find(struct fib *f, const net_addr *a)
 #define FIB_SLOT(type) do {                                              \
   const net_addr_##type *key = CAST(type) addr;                          \
   u32 hash = net_hash_##type(key);                                      \
-  struct fib_node **link = fib->hash_table + (hash >> fib->hash_shift);  \
+  uint index = hash >> fib->hash_shift;                                 \
+  struct fib_node **link = fib->hash_table + index;                      \
+  byte *bound = fib_bounds(fib) + index;                                \
+  byte tag = fib_tag(fib, hash);                                        \
+  if (!*link || (tag < *bound))                                         \
+  {                                                                     \
+    *bound = tag;                                                       \
+    *slot = link;                                                       \
+    return NULL;                                                        \
+  }                                                                     \
   for (struct fib_node *node = *link; node; node = node->next)           \
   {                                                                     \
     const net_addr_##type *current = CAST(type) node->addr;             \

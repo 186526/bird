@@ -300,6 +300,47 @@ t_vpn_rehash(void)
   return 1;
 }
 
+static int
+t_fib_head_delete(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  pool *storage = rp_new(&root_pool, "FIB bucket bounds");
+  struct fib table;
+  fib_init(&table, storage, NET_IP4, sizeof(struct test_node), OFFSETOF(struct test_node, n), 4, NULL);
+
+  /* Three separate tags in bucket zero, in increasing hash order. */
+  net_addr_union keys[3] = {};
+  uint found = 0;
+  for (uint id = 1; (id < 65536) && (found != 7); id++)
+  {
+    net_addr_ip4 addr = NET_ADDR_IP4(ip4_from_u32(id), 32);
+    uint group = net_hash_ip4(&addr) >> 26;
+    if (group < ARRAY_SIZE(keys))
+    {
+      keys[group].ip4 = addr;
+      found |= 1U << group;
+    }
+  }
+  bt_assert(found == 7);
+  struct test_node *last = fib_get(&table, &keys[2].n);
+  struct test_node *first = fib_get(&table, &keys[0].n);
+  bt_assert(first->n.next == &last->n);
+  fib_delete(&table, first);
+  struct test_node *middle = fib_get(&table, &keys[1].n);
+  bt_assert(middle->n.next == &last->n);
+  bt_assert(fib_get(&table, &keys[2].n) == last);
+  bt_assert(fib_get(&table, &keys[1].n) == middle);
+  fib_delete(&table, middle);
+  fib_delete(&table, last);
+  first = fib_get(&table, &keys[0].n);
+  bt_assert(fib_get(&table, &keys[0].n) == first && table.entries == 1);
+  fib_free(&table);
+  rfree(storage);
+  bt_bird_cleanup();
+  return 1;
+}
+
 static int UNUSED
 t_bench_fib_datasets(void)
 {
@@ -326,6 +367,7 @@ main(int argc, char *argv[])
   bt_test_suite(t_fib_walk, "Testing FIB_WALK() on random FIB");
   bt_test_suite(t_fib_equal_hash, "Finding distinct ROAs with equal hashes across rehash");
   bt_test_suite(t_vpn_rehash, "VPN FIB grows and shrinks without changing lookup or walk order");
+  bt_test_suite(t_fib_head_delete, "FIB insertion after deleting the smallest hash in a bucket");
 
   // bt_test_suite(t_bench_fib_datasets, "Benchmark FIB from datasets by random subset of nets");
 
