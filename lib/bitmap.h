@@ -45,6 +45,7 @@ struct hmap
   u32 size[4];
   u32 *data[4];
   u32 root[8];
+  u32 first_word; /* All lower leaf words are full. */
 };
 
 static inline uint hmap_max(struct hmap *b)
@@ -58,6 +59,7 @@ void hmap_free(struct hmap *b);
 void hmap_set(struct hmap *b, uint n);
 void hmap_clear(struct hmap *b, uint n);
 u32 hmap_first_zero(struct hmap *b);
+u32 hmap_alloc(struct hmap *map);
 void hmap_check(struct hmap *b);
 
 

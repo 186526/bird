@@ -68,6 +68,7 @@ bmap_free(struct bmap *b)
 void
 hmap_init(struct hmap *b, pool *p, uint size)
 {
+  b->first_word = 0;
   b->size[0] = B256_SIZE(size);
   b->size[1] = B256_STEP(b->size[0]);
   b->size[2] = B256_STEP(b->size[1]);
@@ -127,13 +128,16 @@ hmap_set(struct hmap *b, uint n)
   if (n >= hmap_max(b))
     hmap_grow(b, n/8 + 1);
 
-  for (int i = 0; i < 4; i++)
-  {
-    BIT32_SET(b->data[i], n);
-    n = n >> 8;
+  /* A partially filled word cannot complete its enclosing block. */
+  if (~BIT32_SET(b->data[0], n))
+    return;
+  if (n / 32 == b->first_word)
+    b->first_word++;
 
-    /* Continue if all bits in 256-bit block are set */
-    if (! b256_and(b->data[i] + 8*n))
+  for (int i = 1; i < 4; i++)
+  {
+    n = n >> 8;
+    if (!b256_and(b->data[i-1] + 8*n) || ~BIT32_SET(b->data[i], n))
       break;
   }
 }
@@ -144,8 +148,11 @@ hmap_clear(struct hmap *b, uint n)
   if (n >= hmap_max(b))
     return;
 
+  b->first_word = MIN(b->first_word, n / 32);
   for (int i = 0; i < 4; i++)
   {
+    if (!BIT32_TEST(b->data[i], n))
+      break;
     BIT32_CLR(b->data[i], n);
     n = n >> 8;
   }
@@ -164,6 +171,14 @@ b256_first_zero(u32 *p)
 u32
 hmap_first_zero(struct hmap *b)
 {
+  if (b->first_word >= b->size[0] / 4)
+    return hmap_max(b);
+
+  u32 available = ~b->data[0][b->first_word];
+  if (available)
+    return 32 * b->first_word + u32_ctz(available);
+
+  /* Filling a hole can leave the hint pointing at a run of full words. */
   u32 n = 0;
 
   for (int i = 3; i >= 0; i--)
@@ -176,7 +191,28 @@ hmap_first_zero(struct hmap *b)
     n = (n << 8) + b256_first_zero(p);
   }
 
+  b->first_word = n / 32;
   return n;
+}
+
+u32
+hmap_alloc(struct hmap *map)
+{
+  uint word = map->first_word;
+  if (word < map->size[0] / sizeof(u32))
+  {
+    u32 *leaf = map->data[0] + word;
+    u32 available = ~*leaf;
+    if (available && (available & (available - 1)))
+    {
+      /* At least one bit stays free, so no parent can become full. */
+      *leaf |= *leaf + 1;
+      return word * 32 + u32_ctz(available);
+    }
+  }
+  u32 id = hmap_first_zero(map);
+  hmap_set(map, id);
+  return id;
 }
 
 void

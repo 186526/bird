@@ -91,6 +91,13 @@ EVPN can reuse local MAC attributes
 within the default VNI. Check these paths with python3 -B test/pipe_refs.py
 and python3 -B test/evpn_mac.py --rust ../BIRD2-Rust ./bird.
 
+Route ID allocation
+===================
+
+Hierarchical bitmaps remember the lowest word that can contain a free ID.
+Clearing a lower bit moves the search back to that word. Run
+`make obj/lib/bitmap_test && obj/lib/bitmap_test' to check reuse and growth.
+
 Grouped BGP refresh experiment
 ==============================
 

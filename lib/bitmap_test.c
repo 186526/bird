@@ -113,6 +113,30 @@ t_hmap_set_clear_random(void)
 }
 
 static int
+t_hmap_first_word(void)
+{
+  struct hmap map;
+  hmap_init(&map, &root_pool, 32);
+  for (uint id = 0; id < 65537; id++)
+  {
+    bt_assert(hmap_first_zero(&map) == id);
+    bt_assert(hmap_alloc(&map) == id);
+  }
+  uint gaps[] = { 0, 31, 32, 255, 256, 65535 };
+  for (uint pos = ARRAY_SIZE(gaps); pos; pos--)
+    hmap_clear(&map, gaps[pos-1]);
+  for (uint pos = 0; pos < ARRAY_SIZE(gaps); pos++)
+  {
+    bt_assert(hmap_first_zero(&map) == gaps[pos]);
+    bt_assert(hmap_alloc(&map) == gaps[pos]);
+  }
+  bt_assert(hmap_first_zero(&map) == 65537);
+  hmap_check(&map);
+  hmap_free(&map);
+  return 1;
+}
+
+static int
 t_hmap_set_clear_fill(void)
 {
   struct hmap b;
@@ -253,6 +277,7 @@ main(int argc, char *argv[])
 
   bt_test_suite(t_bmap_set_clear_random, "BMap - random sequence of sets / clears");
   bt_test_suite(t_hmap_set_clear_random, "HMap - random sequence of sets / clears");
+  bt_test_suite(t_hmap_first_word, "HMap - reuse low IDs across full blocks and growth");
   bt_test_suite(t_hmap_set_clear_fill, "HMap - linear sets and random clears");
   bt_test_suite(t_lmap_set_clear_fill, "LMap - linear sets and random clears");
 
