@@ -114,7 +114,9 @@ Both single-loop builds have a separate code cache version from the
 two-loop build. `BIRD_FC_NO_BATCH=1` forces scalar evaluation.
 BIRD uses batches on eligible BGP updates, BGP import and export reloads
 and route queries. Only independent filters with complete verdicts are
-eligible. Damping, route limits and multiple import paths restrict reload
+eligible. While an asynchronous build is pending, the host can evaluate
+these batches in optimized IR and counts their instructions separately.
+Deferred policies still activate on first scalar use. Damping, route limits and multiple import paths restrict reload
 batching. The routing thread commits results in input order before
 releasing temporary storage.
 

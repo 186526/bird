@@ -365,8 +365,13 @@ fc_can_batch(const struct filter *filter)
 #ifdef CONFIG_FILTER_BATCH
   if (!filter || filter == FILTER_REJECT || !filter->program) return 0;
   const struct fc_program *program = filter->program;
-  return program->pure && program->compiled && program->compiled->eval_batch &&
-    !program->owner->scalar_only;
+  if (!program->pure || program->owner->scalar_only)
+    return 0;
+#ifdef CONFIG_FILTER_IR_OPT
+  if (!program->compiled)
+    return program->owner->plugin && !program->deferred;
+#endif
+  return program->compiled && program->compiled->eval_batch;
 #else
   (void) filter;
   return 0;
@@ -392,6 +397,23 @@ fc_batch(const struct filter *filter, struct rte **routes, uint32_t count, uint3
   for (uint target = 0; target < program->prefetch_count; target++)
     for (uint pos = 0; pos < count; pos++)
       __builtin_prefetch(fc_prefetch(refs[pos], program->prefetch_ids[target]), 0, 2);
+#endif
+#ifdef CONFIG_FILTER_IR_OPT
+  /* The same complete, read-only IR can run while the worker compiles it.
+   * Do not count these calls as native batches. */
+  if (!code)
+  {
+    struct fc_config *profile = profile_state();
+    for (uint pos = 0; pos < count; pos++)
+    {
+      if (profile)
+        refs[pos]->ir_steps = &profile->ir;
+      results[pos] = fc_interpret(refs[pos]);
+      if (results[pos] != F_ACCEPT && results[pos] != F_REJECT)
+        return pos;
+    }
+    return count;
+  }
 #endif
   size_t done = code->eval_batch(code, refs, count, results);
   if (done > count) return 0;
