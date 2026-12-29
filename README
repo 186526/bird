@@ -137,6 +137,10 @@ EVPN can reuse local MAC attributes
 within the default VNI. Check these paths with python3 -B test/pipe_refs.py
 and python3 -B test/evpn_mac.py --rust ../BIRD2-Rust ./bird.
 
+L3VPN supplies the same capacity hint for IP and VPN destinations.
+Run python3 -B test/vpn_fast.py in an isolated network namespace to
+check both address families, target changes and withdrawals.
+
 OSPF keeps an external route hint per advertisement position. A full
 prefix comparison guards each hit. Route deletion invalidates all hints.
 Run bash test/ospf_order.sh to check order, removal and duplicate prefixes.

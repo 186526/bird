@@ -304,6 +304,7 @@ l3vpn_rt_notify(struct proto *P, struct channel *c0, net *net, rte *new, rte *ol
     }
 
     rte *e = rte_get_temp(a, src);
+    fib_hint_feed(&dst->table->fib, &c0->table->fib);
     rte_update2(dst, n, e, src);
   }
   else
