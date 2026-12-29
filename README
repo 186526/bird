@@ -61,16 +61,16 @@ Route flap damping is disabled on each channel until explicitly configured.
 Route processing experiments
 ============================
 
-For the measured Linux build, use a fresh source checkout and run
+For the large-table Linux build, use a fresh source checkout and run
 
     autoreconf
     ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
-      CC="clang -DRTA_INDEX_DYNAMIC -DBIRD_NETLINK_BATCH=16 -DBIRD_FC_NO_PREFETCH"
+      CC="clang -std=gnu23 -DRTA_INDEX_SWISS -DBIRD_NETLINK_BATCH=16 -DBIRD_FC_NO_PREFETCH"
     make -j4
 
 The default attribute index keeps its 32768-bucket ceiling. RTA_INDEX_DYNAMIC
 allows the chains to grow within a 16 MiB index budget, including rebuilds.
-Use RTA_INDEX_SWISS in place of RTA_INDEX_DYNAMIC to test 16-slot groups
+The large-table build selects RTA_INDEX_SWISS for 16-slot groups
 with a 7/8 load limit and chained overflow at the budget. RTA_INDEX_SCALAR
 disables SSE2 group comparisons. RTA_INDEX_STATS adds diagnostic counters
 to 'show memory'. Run bash test/rta_index.sh to exercise the index variants.
