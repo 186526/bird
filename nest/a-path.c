@@ -1019,6 +1019,18 @@ int
 as_path_match(const struct adata *path, const struct f_path_mask *mask)
 {
 #ifdef CONFIG_FAST_HELPERS
+  /* Both wildcards can absorb the entire remainder, including adjacent
+   * AS_SET segments. No position array is needed for membership. */
+  if (mask->len == 3 && mask->item[0].kind == PM_ASTERISK &&
+      mask->item[2].kind == PM_ASTERISK)
+  {
+    const struct f_path_mask_item *member = &mask->item[1];
+    if (member->kind == PM_ASN_SET)
+      return as_path_match_set(path, member->set);
+    if (member->kind == PM_ASN)
+      return as_path_contains(path, member->asn, 1);
+  }
+
   int result = match_sequence(path, mask);
   if (result >= 0) return result;
   if (path->length / BS < 64)

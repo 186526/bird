@@ -100,6 +100,20 @@ t_path_mask_sets(void)
   bt_assert(as_path_match(path, mask));
   mask->item[6].set = NULL;
   bt_assert(!as_path_match(path, mask));
+
+  mask->len = 3;
+  mask->item[0].kind = mask->item[2].kind = PM_ASTERISK;
+  mask->item[1].asn = 4;
+  bt_assert(as_path_match(path, mask));
+  mask->item[1].asn = 2;
+  bt_assert(!as_path_match(path, mask));
+  mask->item[1] = (struct f_path_mask_item) { .kind = PM_ASN_SET, .set = &range };
+  range.from.val.i = range.to.val.i = 6;
+  bt_assert(as_path_match(path, mask));
+  range.from.val.i = range.to.val.i = 2;
+  bt_assert(!as_path_match(path, mask));
+  path->length = 0;
+  bt_assert(!as_path_match(path, mask));
   tmp_flush();
   return 1;
 }
