@@ -35,6 +35,8 @@ struct rt_show_output {
   char info[256];
   const byte *suffix;
   uint suffix_length;
+  const struct proto *static_source;
+  uint static_pref;
   uint count_pos, count_end;
 };
 
@@ -75,7 +77,7 @@ struct rt_show_header {
 };
 
 static inline void
-rt_show_header(struct cli *client, const struct rt_show_header *line)
+rt_show_header(struct cli *client, const struct rt_show_header *line, rte *route, int preferred)
 {
   struct rt_show_output *output = client->rover;
   struct cli_out *out = client->tx_write;
@@ -111,7 +113,46 @@ rt_show_header(struct cli *client, const struct rt_show_header *line)
     strcpy(output->info, line->info);
     output->suffix = start + 1 + width;
     output->suffix_length = out->wpos - output->suffix;
+    /* static_get_route_info() prints just the preference without an IGP metric. */
+    output->static_source = preferred && (route->src->proto->proto->class == PROTOCOL_STATIC) &&
+      !ea_find(route->attrs->eattrs, EA_GEN_IGP_METRIC) ? route->src->proto : NULL;
+    output->static_pref = route->attrs->pref;
   }
+}
+
+/* Repeated primary static routes only need a different prefix. Keep the
+ * normal path for labels, metrics, multiple paths and extra output lines. */
+static inline int
+rt_show_repeat_static(struct cli *client, rte *route)
+{
+  struct rt_show_output *output = client->rover;
+  const net_addr *addr = route->net->n.addr;
+  rta *attrs = route->attrs;
+  if (!output->suffix || (output->static_source != route->src->proto) || (addr->type != NET_IP4) ||
+      (output->static_pref != attrs->pref) || (output->lastmod != route->lastmod) ||
+      (attrs->dest == RTD_UNICAST) ||
+      (output->dest != rta_dest_name(attrs->dest)) || ipa_nonzero(attrs->from) ||
+      (client->last_reply != 1007))
+    return 0;
+
+  /* Both attributes are at the beginning of the sorted attribute space. */
+  ea_list *list = attrs->eattrs;
+  if (list && (!(list->flags & EALF_SORTED) || list->next ||
+               (list->count && (list->attrs[0].id <= EA_MPLS_LABEL))))
+    return 0;
+
+  struct cli_out *out = client->tx_write;
+  uint size = 21 + output->suffix_length;
+  if ((size >= CLI_LINE_SIZE) || (out->end - out->wpos < size))
+    return 0;
+
+  byte *start = out->wpos;
+  *start = ' ';
+  char *end = ip4_px_ntop(net4_prefix(addr), net4_pxlen(addr), start + 1);
+  memset(end, ' ', (char *) start + 21 - end);
+  memcpy(start + 21, output->suffix, output->suffix_length);
+  out->wpos += size;
+  return 1;
 }
 
 static void
@@ -147,7 +188,7 @@ rt_show_rte(struct cli *c, byte *ia, rte *e, struct rt_show_data *d, int primary
     .prefix = (char *) ia, .dest = rta_dest_name(a->dest),
     .proto = e->src->proto->name, .time = tm, .from = (char *) from,
     .marker = primary ? (sync_error ? " !" : " *") : "", .info = (char *) info,
-  });
+  }, e, primary && !sync_error);
 
   if (d->verbose)
     damping_show_route(c, e);
@@ -323,7 +364,8 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d, uint verdict)
       if ((verdict == BIRD_FC_CONTINUE ? (uint) f_run(d->filter, &e, c->show_pool, 0) : verdict) > F_ACCEPT)
 	goto skip;
 
-      if (d->stats < 2)
+      if ((d->stats < 2) && !(primary && (e == n->routes) && !e->next &&
+                             !d->verbose && !d->kernel && rt_show_repeat_static(c, e)))
       {
 	int label = (int) ea_get_int(e->attrs->eattrs, EA_MPLS_LABEL, (uint) -1);
 

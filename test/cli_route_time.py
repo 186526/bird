@@ -12,7 +12,9 @@ NETWORKS = [f"10.{index // 256}.{index % 256}.0/24" for index in range(513)]
 
 
 def configuration():
-    routes = "\n".join(f"route {network} blackhole;" for network in NETWORKS)
+    routes = "\n".join(f"route {network} blackhole" +
+                       (" { igp_metric = 42; };" if index % 17 == 0 else ";")
+                       for index, network in enumerate(NETWORKS))
     return f"""
 router id 192.0.2.1;
 timeformat route "configured";
@@ -37,8 +39,8 @@ def exchange(sock, command):
 def verify_rows(sock, timestamp):
     header, *rows = exchange(sock, b"show route table master4").splitlines()
     check(header == b"1007-Table master4:", header)
-    expected = [f" {network:<20} blackhole [origins {timestamp}] * (200)".encode()
-                for network in NETWORKS]
+    expected = [f" {network:<20} blackhole [origins {timestamp}] * (200{'/42' if index % 17 == 0 else ''})".encode()
+                for index, network in enumerate(NETWORKS)]
     check(sorted(rows) == sorted(expected), (len(rows), rows[:2]))
     ipv6 = exchange(sock, b"show route table master6")
     expected = (f"1007-Table master6:\n"

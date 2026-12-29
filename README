@@ -162,6 +162,12 @@ assignments into the ordered list before pruning equal IDs. Run
 bash test/rta_index.sh to compare with general normalization and check
 the retained MPLS next hops after releasing the input.
 
+For plain IPv4 output, show route can reuse a complete static route
+suffix after filtering. Changes to the time, destination, preference
+or source use the normal formatter. Labels, IGP metrics and multi-path
+output retain their own formatting. Run python3 -B test/cli_route_time.py
+to check metrics and timestamps across buffers and CLI sessions.
+
 Babel checks the next prefix in each neighbour's existing route list
 before searching the table. Run python3 -B test/babel_expiry.py in an
 isolated network namespace to check reordering, retraction and expiry.
