@@ -30,6 +30,8 @@ protocol l3vpn blue {{
 protocol static plain {{
     ipv4 {{ table red4; }};
     route 10.0.0.0/24 blackhole;
+    route 10.0.1.0/24 blackhole;
+    route 10.0.2.0/24 prohibit;
 }}
 protocol static tagged {{
     ipv6 {{ table red6; }};
@@ -50,7 +52,11 @@ def verify(query, target):
         expect(query, output, rf"\(rt, 65000, {target}\)")
         result = query(output)
         check("mpls_label:" not in result and "mpls_policy:" not in result, result)
-        check(result.count("(rt, 65000,") == 1, result)
+        check(result.count("(rt, 65000,") == (3 if family == 4 else 1), result)
+        if family == 4:
+            for index, kind in enumerate(("blackhole", "blackhole", "prohibit")):
+                route = query(f"show route table blue4 10.0.{index}.0/24 all")
+                check(kind in route and f"(rt, 65000, {target})" in route, route)
         if family == 6:
             check("(ro, 65000, 5)" in result and "BGP.local_pref: 178" in result, result)
 

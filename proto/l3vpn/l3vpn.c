@@ -225,6 +225,52 @@ l3vpn_export_attrs(struct l3vpn_proto *p, ea_list *source, struct l3vpn_attrs *s
 }
 
 static void
+l3vpn_clear_import(struct l3vpn_import_cache *cache)
+{
+  rta_free(cache->input);
+  rta_free(cache->output);
+  *cache = (struct l3vpn_import_cache) {};
+}
+
+static void
+l3vpn_import(struct channel *dst, const net_addr *prefix, struct rte_src *source, rta *input)
+{
+  struct l3vpn_proto *vpn = (void *) dst->proto;
+  struct l3vpn_import_cache *cache = &vpn->imported;
+  bool reuse = rta_is_cached(input) && !input->hostentry && !dst->damping && !dst->in_filter;
+  struct l3vpn_attrs storage;
+  rta *output;
+
+  if (reuse && (cache->input == input) && (cache->channel == dst))
+    output = rta_clone(cache->output);
+  else
+  {
+    output = alloca(RTA_MAX_SIZE);
+    *output = (rta) {
+      .source = RTS_L3VPN,
+      .scope = SCOPE_UNIVERSE,
+      .dest = input->dest,
+      .pref = dst->preference,
+      .igp_metric = input->igp_metric,
+      .eattrs = l3vpn_strip_attrs(input->eattrs, &storage, dst->damping),
+    };
+    nexthop_link(output, &input->nh);
+    if (reuse)
+    {
+      /* Only the IP destination strips the label policy. VPN export
+       * must resolve the FEC for each prefix, even for identical inputs. */
+      l3vpn_clear_import(cache);
+      cache->channel = dst;
+      cache->input = rta_clone(input);
+      cache->output = rta_lookup(output);
+      output = rta_clone(cache->output);
+    }
+  }
+
+  rte_update2(dst, prefix, rte_get_temp(output, source), source);
+}
+
+static void
 l3vpn_rt_notify(struct proto *P, struct channel *c0, net *net, rte *new, rte *old UNUSED)
 {
   struct l3vpn_proto *p = (void *) P;
@@ -269,48 +315,41 @@ l3vpn_rt_notify(struct proto *P, struct channel *c0, net *net, rte *new, rte *ol
     return;
   }
 
-  if (new)
-  {
-    struct l3vpn_attrs storage;
-    const rta *a0 = new->attrs;
-    rta *a = alloca(RTA_MAX_SIZE);
-    *a = (rta) {
-      .source = RTS_L3VPN,
-      .scope = SCOPE_UNIVERSE,
-      .dest = a0->dest,
-      .pref = dst->preference
-    };
-
-    nexthop_link(a, &a0->nh);
-
-    if (export)
-    {
-      l3vpn_export_attrs(p, a0->eattrs, &storage, dst->damping);
-      a->eattrs = &storage.list;
-
-      /* Replace MPLS-incompatible nexthop with lookup in VRF table */
-      if (!mpls_valid_nexthop(a) && p->p.vrf)
-      {
-	a->dest = RTD_UNICAST;
-	a->nh = (struct nexthop) { .iface = p->p.vrf };
-      }
-    }
-
-    else
-    {
-      a->eattrs = l3vpn_strip_attrs(a0->eattrs, &storage, dst->damping);
-      /* Keep original IGP metric as a base for L3VPN metric */
-      a->igp_metric = a0->igp_metric;
-    }
-
-    rte *e = rte_get_temp(a, src);
-    fib_hint_feed(&dst->table->fib, &c0->table->fib);
-    rte_update2(dst, n, e, src);
-  }
-  else
+  if (!new)
   {
     rte_update2(dst, n, NULL, src);
+    return;
   }
+
+  fib_hint_feed(&dst->table->fib, &c0->table->fib);
+  if (!export)
+  {
+    l3vpn_import(dst, n, src, new->attrs);
+    return;
+  }
+
+  struct l3vpn_attrs storage;
+  const rta *input = new->attrs;
+  rta *output = alloca(RTA_MAX_SIZE);
+  *output = (rta) {
+    .source = RTS_L3VPN,
+    .scope = SCOPE_UNIVERSE,
+    .dest = input->dest,
+    .pref = dst->preference,
+  };
+
+  nexthop_link(output, &input->nh);
+  l3vpn_export_attrs(p, input->eattrs, &storage, dst->damping);
+  output->eattrs = &storage.list;
+
+  /* Replace MPLS-incompatible nexthop with lookup in VRF table */
+  if (!mpls_valid_nexthop(output) && p->p.vrf)
+  {
+    output->dest = RTD_UNICAST;
+    output->nh = (struct nexthop) { .iface = p->p.vrf };
+  }
+
+  rte_update2(dst, n, rte_get_temp(output, src), src);
 }
 
 
@@ -461,8 +500,9 @@ l3vpn_start(struct proto *P)
 static int
 l3vpn_shutdown(struct proto *P)
 {
-  // struct l3vpn_proto *p = (void *) P;
+  struct l3vpn_proto *p = (void *) P;
 
+  l3vpn_clear_import(&p->imported);
   proto_shutdown_mpls_map(P, 1);
 
   return PS_DOWN;
@@ -484,6 +524,7 @@ l3vpn_reconfigure(struct proto *P, struct proto_config *CF)
   if (!rd_equal(p->rd, cf->rd))
     return 0;
 
+  l3vpn_clear_import(&p->imported);
   int import_changed = !same_tree(p->import_target, cf->import_target);
   int export_changed = !same_tree(p->export_target, cf->export_target);
 

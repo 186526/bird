@@ -24,6 +24,12 @@ struct l3vpn_config {
   const struct f_tree *export_target;
 };
 
+struct l3vpn_import_cache {
+  struct channel *channel;
+  struct rta *input;
+  struct rta *output;
+};
+
 struct l3vpn_proto {
   struct proto p;
   struct channel *ip4_channel;
@@ -36,6 +42,7 @@ struct l3vpn_proto {
   const struct f_tree *export_target;
   struct adata *export_targets;
   uint import_target_one;
+  struct l3vpn_import_cache imported;
 };
 
 #endif
