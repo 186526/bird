@@ -10,7 +10,8 @@
 #include "nest/bird.h"
 
 #define POPTRIE_MAX_BYTES (64u << 20)
-#define POPTRIE4_MIN_PREFIXES 65536u
+#define POPTRIE4_MIN_PREFIXES 4096u
+#define POPTRIE4_PAGED_PREFIXES 65536u
 #define POPTRIE6_MIN_PREFIXES 4096u
 
 struct f_trie;

@@ -13,6 +13,7 @@
 
 struct prefix_index {
   size_t size;
+  uint shift4;
   union {
     struct entry4 *root4;
     struct level6 *root6;
@@ -35,9 +36,9 @@ reserve_index(struct index_pool *pool, size_t bytes)
 }
 
 /*
- * IPv4: a direct /16 table, optional /24 pages and bitmaps of exact /32
- * decisions. Only expand branching nodes. A sparse tail or an exhausted
- * budget leaves the corresponding frame for the ordinary trie walk.
+ * IPv4: medium sets skip the first 12 bits without allocating /24 pages.
+ * Large sets use a /16 table, optional /24 pages and bitmaps of exact /32
+ * decisions. The ordinary walk handles sparse tails and short queries.
  */
 struct entry4 {
   const struct f_trie_node4 *frame;
@@ -121,28 +122,35 @@ build_page(struct index_pool *pool, struct entry4 entry, u32 base)
 }
 
 static struct entry4 *
-build4(struct index_pool *pool, const struct f_trie_node4 *root)
+build4(struct index_pool *pool, const struct f_trie_node4 *root, uint depth)
 {
-  struct entry4 *table = reserve_index(pool, (1u << 16) * sizeof(*table));
+  uint slots = 1u << depth;
+  struct entry4 *table = reserve_index(pool, slots * sizeof(*table));
   if (!table)
     return NULL;
 
   struct entry4 start = { .frame = root };
-  for (uint slot = 0; slot < (1u << 16); slot++)
+  for (uint slot = 0; slot < slots; slot++)
   {
-    u32 base = slot << 16;
-    table[slot] = advance4(start, ip4_from_u32(base), 16);
-    if (branching4(table[slot].frame, 24))
+    u32 base = slot << (32 - depth);
+    table[slot] = advance4(start, ip4_from_u32(base), depth);
+    if (depth == 16 && branching4(table[slot].frame, 24))
       table[slot].page = build_page(pool, table[slot], base);
   }
   return table;
+}
+
+static inline const struct entry4 *
+root_entry4(const struct prefix_index *index, ip4_addr addr)
+{
+  return index->root4 + (_I(addr) >> index->shift4);
 }
 
 int
 poptrie4_lookup(const struct prefix_index *index, ip4_addr addr, uint plen,
 		const struct f_trie_node4 **frame)
 {
-  const struct entry4 *entry = index->root4 + (_I(addr) >> 16);
+  const struct entry4 *entry = root_entry4(index, addr);
   if ((plen >= 24) && entry->page)
   {
     entry = entry->page + ip4_getbits(addr, 16, 8);
@@ -287,7 +295,7 @@ trie_prefetch_target(const struct f_trie *trie, const net_addr *net)
   {
     ip4_addr addr = net4_prefix(net);
     if (trie->index && net->pxlen >= 16)
-      return trie->index->root4 + (_I(addr) >> 16);
+      return root_entry4(trie->index, addr);
     const struct f_trie_node4 *root = &trie->root.v4;
     return root->c[ip4_getbits(addr, 0, TRIE_STEP)] ?: root;
   }
@@ -351,10 +359,12 @@ trie_index_build_limit(struct f_trie *trie, size_t budget)
 
   budget = MIN(budget, POPTRIE_MAX_BYTES);
   struct index_pool pool = { trie->lp, budget - sizeof(struct prefix_index) };
-  struct prefix_index index;
+  struct prefix_index index = {};
   if (trie->ipv4)
   {
-    index.root4 = build4(&pool, &trie->root.v4);
+    uint depth = trie->entry_count < POPTRIE4_PAGED_PREFIXES ? 12 : 16;
+    index.shift4 = 32 - depth;
+    index.root4 = build4(&pool, &trie->root.v4, depth);
     if (!index.root4)
       return;
   }

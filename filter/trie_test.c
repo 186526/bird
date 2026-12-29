@@ -899,12 +899,11 @@ index_prefix(net_addr *net, int ipv4, uint value, uint len)
 }
 
 static void
-check_index(const struct f_trie *trie, int ipv4)
+check_index(const struct f_trie *trie, int ipv4, uint count)
 {
   struct f_trie plain = *trie;
   plain.index = NULL;
   uint maximum = ipv4 ? 32 : 128;
-  uint count = ipv4 ? POPTRIE4_MIN_PREFIXES : POPTRIE6_MIN_PREFIXES;
   net_addr net;
   index_prefix(&net, !ipv4, 0, 16);
   bt_assert(trie_prefetch_target(trie, &net) == &trie->root);
@@ -960,10 +959,12 @@ t_trie_index(void)
   bt_bird_init();
   bt_config_parse(BT_CONFIG_SIMPLE);
 
-  for (int ipv4 = 0; ipv4 <= 1; ipv4++)
+  const uint sizes[] = { POPTRIE6_MIN_PREFIXES, POPTRIE4_MIN_PREFIXES, POPTRIE4_PAGED_PREFIXES };
+  for (uint variant = 0; variant < ARRAY_SIZE(sizes); variant++)
   {
+    int ipv4 = variant != 0;
     struct f_trie *trie = f_new_trie(tmp_linpool, 0);
-    uint threshold = ipv4 ? POPTRIE4_MIN_PREFIXES : POPTRIE6_MIN_PREFIXES;
+    uint threshold = sizes[variant];
     uint length = ipv4 ? 32 : 128;
     net_addr net;
     for (uint pos = 0; pos < threshold - 1; pos++)
@@ -971,8 +972,11 @@ t_trie_index(void)
       index_prefix(&net, ipv4, pos, length);
       trie_add_prefix(trie, &net, length, length);
     }
-    trie_index_build(trie);
-    bt_assert(!trie->index);
+    if (threshold != POPTRIE4_PAGED_PREFIXES)
+    {
+      trie_index_build(trie);
+      bt_assert(!trie->index);
+    }
     index_prefix(&net, ipv4, threshold - 1, length);
     trie_add_prefix(trie, &net, length, length);
     trie_index_build_limit(trie, 8);
@@ -980,10 +984,10 @@ t_trie_index(void)
 #ifdef CONFIG_FAST_HELPERS
     /* Limit construction to the direct table or the first IPv6 window. */
     struct f_trie partial = *trie;
-    size_t budget = ipv4 ? (sizeof(void *) * 3u << 16) + 32 : 96;
+    size_t budget = ipv4 ? sizeof(void *) * 3u * threshold + 32 : 96;
     trie_index_build_limit(&partial, budget);
     bt_assert(partial.index && trie_index_size(&partial) <= budget);
-    check_index(&partial, ipv4);
+    check_index(&partial, ipv4, threshold);
 #endif
     trie_index_build(trie);
 #ifdef CONFIG_FAST_HELPERS
@@ -992,11 +996,11 @@ t_trie_index(void)
 #else
     bt_assert(!trie->index);
 #endif
-    check_index(trie, ipv4);
+    check_index(trie, ipv4, threshold);
     index_patterns(trie, ipv4);
     bt_assert(!trie->index);
     trie_index_build(trie);
-    check_index(trie, ipv4);
+    check_index(trie, ipv4, threshold);
     tmp_flush();
   }
 
