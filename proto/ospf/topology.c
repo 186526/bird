@@ -27,6 +27,16 @@ static inline void * lsab_flush(struct ospf_proto *p);
 static inline void lsab_reset(struct ospf_proto *p);
 
 
+static inline void
+ospf_link_lsa(struct ospf_proto *p, struct top_hash_entry *entry)
+{
+  if (SNODE_VALID(entry))
+    return;
+
+  s_add_tail(&p->lsal, SNODE entry);
+  BUFFER_PUSH(p->lsa_order) = entry;
+}
+
 /**
  * ospf_install_lsa - install new LSA into database
  * @p: OSPF protocol instance
@@ -52,8 +62,7 @@ ospf_install_lsa(struct ospf_proto *p, struct ospf_lsa_header *lsa, u32 type, u3
 
   en = ospf_hash_get(p->gr, domain, lsa->id, lsa->rt, type);
 
-  if (!SNODE_VALID(en))
-    s_add_tail(&p->lsal, SNODE en);
+  ospf_link_lsa(p, en);
 
   if ((en->lsa_body == NULL) ||			/* No old LSA */
       (en->lsa.length != lsa->length) ||
@@ -303,8 +312,7 @@ ospf_originate_lsa(struct ospf_proto *p, struct ospf_new_lsa *lsa)
 
   en = ospf_hash_get(p->gr, lsa->dom, lsa->id, p->router_id, lsa->type);
 
-  if (!SNODE_VALID(en))
-    s_add_tail(&p->lsal, SNODE en);
+  ospf_link_lsa(p, en);
 
   if (!en->nf || !en->lsa_body)
     en->nf = lsa->nf;
@@ -518,12 +526,24 @@ ospf_remove_lsa(struct ospf_proto *p, struct top_hash_entry *en)
 void
 ospf_update_lsadb(struct ospf_proto *p)
 {
-  struct top_hash_entry *en, *nxt;
   btime now_ = current_time();
   int real_age;
+  uint kept = 0;
 
-  WALK_SLIST_DELSAFE(en, nxt, p->lsal)
+  /* Only this pass unlinks LSAs. Compact in place so database exchange
+   * iterators can keep using the original list and its deletion rules. */
+  for (uint pos = 0; pos < p->lsa_order.used; pos++)
   {
+    if (pos + 16 < p->lsa_order.used)
+    {
+      struct top_hash_entry *ahead = p->lsa_order.data[pos + 16];
+      __builtin_prefetch(&ahead->lsa);
+      __builtin_prefetch(&ahead->inst_time);
+    }
+    struct top_hash_entry *en = p->lsa_order.data[pos];
+    if (kept != pos)
+      p->lsa_order.data[kept] = en;
+    kept++;
     if (en->next_lsa_body)
       ospf_originate_next_lsa(p, en);
 
@@ -536,7 +556,10 @@ ospf_update_lsadb(struct ospf_proto *p)
 
       if ((en->lsa_body == NULL) && (en->next_lsa_body == NULL) &&
 	  ((en->lsa.rt != p->router_id) || (real_age >= LSA_MAXAGE)))
-	ospf_remove_lsa(p, en);
+      {
+        kept--;
+        ospf_remove_lsa(p, en);
+      }
 
       continue;
     }
@@ -555,6 +578,7 @@ ospf_update_lsadb(struct ospf_proto *p)
 
     en->lsa.age = real_age;
   }
+  p->lsa_order.used = kept;
 }
 
 void

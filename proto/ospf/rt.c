@@ -1687,12 +1687,20 @@ ospf_rt_reset(struct ospf_proto *p)
 
   /* Only local LSAs can originate during SPF. Remote entries remain live
    * until the next database update. Keep their original traversal order. */
-  if (p->gr->hash_entries)
-    inputs.external = lp_alloc(p->nhpool, p->gr->hash_entries * sizeof(*inputs.external));
+  if (p->lsa_order.used)
+    inputs.external = lp_alloc(p->nhpool, p->lsa_order.used * sizeof(*inputs.external));
 
   /* Reset SPF data in LSA db */
-  WALK_SLIST(en, p->lsal)
+  for (uint pos = 0; pos < p->lsa_order.used; pos++)
   {
+    if (pos + 16 < p->lsa_order.used)
+    {
+      struct top_hash_entry *ahead = p->lsa_order.data[pos + 16];
+      __builtin_prefetch(&ahead->lsa_type);
+      __builtin_prefetch(&ahead->nhs);
+      __builtin_prefetch(&ahead->mode);
+    }
+    en = p->lsa_order.data[pos];
     en->color = OUTSPF;
     en->dist = LSINFINITY;
     en->nhs = NULL;

@@ -308,6 +308,7 @@ ospf_start(struct proto *P)
   p->areano = 0;
   p->gr = ospf_top_new(p, P->pool);
   s_init_list(&(p->lsal));
+  BUFFER_INIT(p->lsa_order, P->pool, 64);
 
   p->flood_event = ev_new_init(P->pool, ospf_flood_event, p);
 

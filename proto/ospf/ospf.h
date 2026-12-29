@@ -13,6 +13,7 @@
 
 #include "nest/bird.h"
 
+#include "lib/buffer.h"
 #include "lib/checksum.h"
 #include "lib/idm.h"
 #include "lib/lists.h"
@@ -216,6 +217,7 @@ struct ospf_proto
   timer *disp_timer;		/* OSPF proto dispatcher */
   uint tick;
   struct top_graph *gr;		/* LSA graph */
+  BUFFER_(struct top_hash_entry *) lsa_order; /* Same order as lsal */
   slist lsal;			/* List of all LSA's */
   int calcrt;			/* Routing table calculation scheduled?
 				   0=no, 1=normal, 2=forced reload */
