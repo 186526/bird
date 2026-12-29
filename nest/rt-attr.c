@@ -1548,6 +1548,18 @@ rta_rebuild_index(void)
 }
 #endif
 
+/* Weak reference on the routing thread. The unmodified input of the next
+ * UPDATE should not evict the most recent normalized policy output. */
+static rta *last_edited;
+
+static inline rta *
+rta_remember(rta *attrs, int edited)
+{
+  if (edited)
+    last_edited = attrs;
+  return attrs;
+}
+
 /**
  * rta_lookup - look up a &rta in attribute cache
  * @o: a un-cached &rta
@@ -1568,8 +1580,15 @@ rta_lookup(rta *o)
   uint h;
 
   ASSERT(!o->cached);
+  int edited = o->eattrs && o->eattrs->next;
   if (o->eattrs)
     ea_normalize(o->eattrs);
+
+  if (edited && last_edited && rta_same(last_edited, o))
+  {
+    RTA_COUNT(rta_record_depth(0, 1));
+    return rta_clone(last_edited);
+  }
 
   h = rta_hash(o);
 #ifdef RTA_INDEX_SWISS
@@ -1579,7 +1598,7 @@ rta_lookup(rta *o)
   r = rta_find_chain(o, h);
 #endif
   if (r)
-    return rta_clone(r);
+    return rta_remember(rta_clone(r), edited);
 
   r = rta_copy(o);
   r->hash_key = h;
@@ -1593,20 +1612,22 @@ rta_lookup(rta *o)
     rta_place(r, slot);
     if (rta_cache_count + rta_deleted > rta_cache_limit)
       rta_rebuild_index();
-    return r;
+    return rta_remember(r, edited);
   }
 #endif
   rta_insert(r);
   if (rta_cache_count > rta_cache_limit)
     rta_rehash(rta_cache_size * 2);
 
-  return r;
+  return rta_remember(r, edited);
 }
 
 void
 rta__free(rta *a)
 {
   ASSERT(rta_cache_count && a->cached);
+  if (last_edited == a)
+    last_edited = NULL;
   rta_cache_count--;
 #ifdef RTA_INDEX_SWISS
   if (rta_control)
@@ -1726,6 +1747,7 @@ rta_show(struct cli *c, rta *a)
 void
 rta_init(void)
 {
+  last_edited = NULL;
   rta_pool = rp_new(&root_pool, "Attributes");
 
   rta_slab_[0] = sl_new(rta_pool, sizeof(rta));

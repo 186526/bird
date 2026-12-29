@@ -45,6 +45,7 @@ check_edits(void)
   rta *other = edited_metric(17);
   assert(other != first && other->eattrs->attrs[0].u.data == 17);
   rta_free(other);
+  assert(!last_edited);
   rta_free(first);
   assert(!rta_cache_count);
 }
