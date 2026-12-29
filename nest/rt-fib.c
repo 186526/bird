@@ -18,9 +18,8 @@
  *
  * Internally, each FIB is represented as a collection of nodes of type &fib_node
  * indexed using a sophisticated hashing mechanism.
- * We use two-stage hashing where we calculate a 16-bit primary hash key independent
- * on hash table size and then we just divide the primary keys modulo table size
- * to get a real hash key used for determining the bucket containing the node.
+ * The high bits of a 32-bit primary key determine the bucket. The primary
+ * key is independent of table size.
  * The lists of nodes in each bucket are sorted according to the primary hash
  * key, hence if we keep the total number of buckets to be a power of two,
  * re-hashing of the structure keeps the relative order of the nodes.
@@ -211,7 +210,6 @@ fib_rehash(struct fib *f, int step)
 }
 
 #define CAST(t) (const net_addr_##t *)
-#define CAST2(t) (net_addr_##t *)
 
 #define FIB_HASH(f,a,t) (net_hash_##t(CAST(t) a) >> f->hash_shift)
 
@@ -222,21 +220,6 @@ fib_rehash(struct fib *f, int step)
       e = e->next;							\
     fib_node_to_user(f, e);						\
   })
-
-#define FIB_INSERT(f,a,e,t)						\
-  ({									\
-  u32 h = net_hash_##t(CAST(t) a);					\
-  struct fib_node **ee = f->hash_table + (h >> f->hash_shift);		\
-  struct fib_node *g;							\
-									\
-  while ((g = *ee) && (net_hash_##t(CAST(t) g->addr) < h))		\
-    ee = &g->next;							\
-									\
-  net_copy_##t(CAST2(t) e->addr, CAST(t) a);				\
-  e->next = *ee;							\
-  *ee = e;								\
-  })
-
 
 static inline u32
 fib_hash(struct fib *f, const net_addr *a)
@@ -287,56 +270,47 @@ fib_find(struct fib *f, const net_addr *a)
   }
 }
 
-static void
-fib_insert(struct fib *f, const net_addr *a, struct fib_node *e)
-{
-  ASSERT(f->addr_type == a->type);
-
-  switch (f->addr_type)
-  {
-  case NET_IP4: FIB_INSERT(f, a, e, ip4); return;
-  case NET_IP6: FIB_INSERT(f, a, e, ip6); return;
-  case NET_VPN4: FIB_INSERT(f, a, e, vpn4); return;
-  case NET_VPN6: FIB_INSERT(f, a, e, vpn6); return;
-  case NET_ROA4: FIB_INSERT(f, a, e, roa4); return;
-  case NET_ROA6: FIB_INSERT(f, a, e, roa6); return;
-  case NET_FLOW4: FIB_INSERT(f, a, e, flow4); return;
-  case NET_FLOW6: FIB_INSERT(f, a, e, flow6); return;
-  case NET_IP6_SADR: FIB_INSERT(f, a, e, ip6_sadr); return;
-  case NET_ETH: FIB_INSERT(f, a, e, eth); return;
-  case NET_MPLS: FIB_INSERT(f, a, e, mpls); return;
-  case NET_ASPA: FIB_INSERT(f, a, e, aspa); return;
-  case NET_EVPN: FIB_INSERT(f, a, e, evpn); return;
-  case NET_NEIGHBOR: FIB_INSERT(f, a, e, nbr); return;
-  default: bug("invalid type");
-  }
-}
-
-
-/* A miss in a sorted unicast chain also gives the insertion point.
- * Equal hashes are inserted before the whole run, as in FIB_INSERT. */
-static inline u32
-fib_unicast_hash(const net_addr *addr)
-{
-  return (addr->type == NET_IP4) ? net_hash_ip4(CAST(ip4) addr) : net_hash_ip6(CAST(ip6) addr);
-}
+/* Save the insertion point during lookup. Equal hashes can denote different
+ * routes (e.g. ROAs with the same prefix), so search the entire equal run
+ * but insert before it to preserve the order seen by suspended iterators. */
+#define FIB_SLOT(type) do {                                              \
+  const net_addr_##type *key = CAST(type) addr;                          \
+  u32 hash = net_hash_##type(key);                                      \
+  struct fib_node **link = fib->hash_table + (hash >> fib->hash_shift);  \
+  for (struct fib_node *node = *link; node; node = node->next)           \
+  {                                                                     \
+    const net_addr_##type *current = CAST(type) node->addr;             \
+    if (net_equal_##type(current, key))                                 \
+      return fib_node_to_user(fib, node);                               \
+    u32 order = net_hash_##type(current);                               \
+    if (order > hash) break;                                            \
+    if (order < hash) link = &node->next;                               \
+  }                                                                     \
+  *slot = link;                                                         \
+  return NULL;                                                          \
+} while (0)
 
 static inline void *
-fib_unicast_slot(struct fib *fib, const net_addr *addr, struct fib_node ***slot)
+fib_find_slot(struct fib *fib, const net_addr *addr, struct fib_node ***slot)
 {
-  u32 hash = fib_unicast_hash(addr);
-  struct fib_node **link = fib->hash_table + (hash >> fib->hash_shift);
-  for (struct fib_node *node = *link; node; node = node->next)
+  switch (fib->addr_type)
   {
-    if (addr->type == NET_IP4 ? net_equal_ip4(CAST(ip4) node->addr, CAST(ip4) addr) :
-                                net_equal_ip6(CAST(ip6) node->addr, CAST(ip6) addr))
-      return fib_node_to_user(fib, node);
-    u32 current = fib_unicast_hash(node->addr);
-    if (current > hash) break;
-    if (current < hash) link = &node->next;
+  case NET_IP4: FIB_SLOT(ip4);
+  case NET_IP6: FIB_SLOT(ip6);
+  case NET_VPN4: FIB_SLOT(vpn4);
+  case NET_VPN6: FIB_SLOT(vpn6);
+  case NET_ROA4: FIB_SLOT(roa4);
+  case NET_ROA6: FIB_SLOT(roa6);
+  case NET_FLOW4: FIB_SLOT(flow4);
+  case NET_FLOW6: FIB_SLOT(flow6);
+  case NET_IP6_SADR: FIB_SLOT(ip6_sadr);
+  case NET_ETH: FIB_SLOT(eth);
+  case NET_MPLS: FIB_SLOT(mpls);
+  case NET_ASPA: FIB_SLOT(aspa);
+  case NET_EVPN: FIB_SLOT(evpn);
+  case NET_NEIGHBOR: FIB_SLOT(nbr);
+  default: bug("invalid type");
   }
-  *slot = link;
-  return NULL;
 }
 
 /**
@@ -352,8 +326,7 @@ fib_get(struct fib *f, const net_addr *a)
 {
   ASSERT(f->addr_type == a->type);
   struct fib_node **slot = NULL;
-  void *b = ((f->addr_type == NET_IP4) || (f->addr_type == NET_IP6)) ?
-    fib_unicast_slot(f, a, &slot) : fib_find(f, a);
+  void *b = fib_find_slot(f, a, &slot);
   if (b)
     return b;
 
@@ -364,14 +337,9 @@ fib_get(struct fib *f, const net_addr *a)
 
   struct fib_node *e = fib_user_to_node(f, b);
   e->readers = NULL;
-  if (slot)
-  {
-    net_copy(e->addr, a);
-    e->next = *slot;
-    *slot = e;
-  }
-  else
-    fib_insert(f, a, e);
+  net_copy(e->addr, a);
+  e->next = *slot;
+  *slot = e;
 
   memset(b, 0, f->node_offset);
   if (f->init)

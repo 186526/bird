@@ -215,6 +215,33 @@ benchmark_fib_dataset(const char *filename, int type)
   return 1;
 }
 
+static int
+t_fib_equal_hash(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  pool *storage = rp_new(&root_pool, "ROA chain");
+  struct fib table;
+  fib_init(&table, storage, NET_ROA4, sizeof(struct test_node), OFFSETOF(struct test_node, n), 4, NULL);
+  net_addr_union key = { .roa4 = NET_ADDR_ROA4(ip4_from_u32(0x0a000000), 8, 24, 1) };
+  struct test_node *oldest = fib_get(&table, &key.n);
+  struct fib_iterator cursor;
+  fit_init(&cursor, &table);
+  for (uint asn = 2; asn <= 100; asn++)
+  {
+    key.roa4.asn = asn;
+    struct test_node *latest = fib_get(&table, &key.n);
+    bt_assert(fib_get_chain(&table, &key.n) == &latest->n);
+    key.roa4.asn = 1;
+    bt_assert(fib_get(&table, &key.n) == oldest);
+    bt_assert(table.entries == asn);
+  }
+  bt_assert(fit_get(&table, &cursor) == &oldest->n);
+  rfree(storage);
+  bt_bird_cleanup();
+  return 1;
+}
+
 static int UNUSED
 t_bench_fib_datasets(void)
 {
@@ -239,6 +266,7 @@ main(int argc, char *argv[])
 
   bt_test_suite(t_match_random_net, "Testing random prefix matching");
   bt_test_suite(t_fib_walk, "Testing FIB_WALK() on random FIB");
+  bt_test_suite(t_fib_equal_hash, "Finding distinct ROAs with equal hashes across rehash");
 
   // bt_test_suite(t_bench_fib_datasets, "Benchmark FIB from datasets by random subset of nets");
 
