@@ -1481,6 +1481,27 @@ struct ospf_spf_inputs {
   int have_stale;
 };
 
+/* The per-area router tables are read-only throughout external SPF. */
+struct ospf_asbr_slot {
+  struct ospf_area *area;
+  u32 router;
+  ort *route;
+};
+
+static inline ort *
+ospf_asbr_lookup(struct ospf_asbr_slot *slots, struct ospf_area *area, u32 router)
+{
+  struct ospf_asbr_slot *slot = &slots[u32_hash(router) >> 26];
+  if ((slot->area != area) || (slot->router != router))
+  {
+    net_addr_ip4 address = net_from_rid(router);
+    slot->area = area;
+    slot->router = router;
+    slot->route = fib_find(&area->rtr, (net_addr *) &address);
+  }
+  return slot->route;
+}
+
 /* RFC 2328 16.4. calculating external routes */
 static void
 ospf_ext_spf(struct ospf_proto *p, const struct ospf_spf_inputs *inputs)
@@ -1492,6 +1513,10 @@ ospf_ext_spf(struct ospf_proto *p, const struct ospf_spf_inputs *inputs)
 
   OSPF_TRACE(D_EVENTS, "Starting routing table calculation for ext routes");
 
+  if (!inputs->count)
+    return;
+
+  struct ospf_asbr_slot slots[64] = {};
   for (uint pos = 0; pos < inputs->count; pos++)
   {
     struct top_hash_entry *en = inputs->external[pos];
@@ -1540,8 +1565,7 @@ ospf_ext_spf(struct ospf_proto *p, const struct ospf_spf_inputs *inputs)
     if (!atmp)
       continue;			/* Should not happen */
 
-    net_addr_ip4 nrid = net_from_rid(en->lsa.rt);
-    nf1 = fib_find(&atmp->rtr, (net_addr *) &nrid);
+    nf1 = ospf_asbr_lookup(slots, atmp, en->lsa.rt);
 
     if (!nf1 || !nf1->n.type)
       continue;			/* No AS boundary router found */
