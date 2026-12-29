@@ -6,14 +6,17 @@ from cache_gc import expect
 from compiler import check, start, stop, wait_ready
 
 
-def configuration(values):
+def configuration(values, ordered=False):
     config = "router id 192.0.2.1; protocol device {}\n"
     for family, prefix, other in [(4, "10.0.0.0/24", "10.0.1.0/24"),
                                   (6, "2001:db8::/64", "2001:db8:1::/64")]:
         config += f"protocol static paths{family} {{ ipv{family};\n"
-        for value in values:
-            config += f"route {prefix} blackhole {{ bgp_med = {value}; }};\n"
-            config += f"route {other} unreachable;\n"
+        primary = [f"route {prefix} blackhole {{ bgp_med = {value}; }};\n" for value in values]
+        secondary = f"route {other} unreachable;\n"
+        if ordered:
+            config += "".join(primary) + secondary * len(values)
+        else:
+            config += "".join(route + secondary for route in primary)
         config += "}\n"
     return config
 
@@ -24,8 +27,8 @@ def exercise(home):
     process, query = start(Path.cwd(), home, home / "cache", source)
     try:
         wait_ready(process, home / "ctl")
-        for values in ([10, 20, 30], [30, 40], [50, 10, 40, 20]):
-            source.write_text(configuration(values))
+        for values, ordered in (([10, 20, 30], True), ([30, 40], True), ([50, 10, 40, 20], False)):
+            source.write_text(configuration(values, ordered))
             check("Reconfigur" in query("configure"), "static reconfiguration failed")
             for family in (4, 6):
                 for value in values:

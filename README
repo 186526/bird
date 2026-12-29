@@ -201,6 +201,12 @@ EVPN tables use a per-table slab for keys up to the size of a MAC-only
 address. Longer keys retain variable-size allocation. Run
 obj/nest/rt-fib_test to check mixed key sizes and slot reuse.
 
+Static IPv4 and IPv6 configurations sorted by address and prefix
+length assign source numbers during validation. An out-of-order
+destination selects the full duplicate index for the entire list.
+Run python3 -B test/static_index.py to check reconfiguration between
+sorted and interleaved duplicates.
+
 Static Ethernet imports with unconditional acceptance reserve space for
 the configured networks even when the bridge has multicast entries.
 The reservation keeps the existing entries and their readers.

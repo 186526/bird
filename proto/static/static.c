@@ -528,7 +528,12 @@ static_postconfig(struct proto_config *CF)
     cf->igp_table_ip6 = (cc->table->addr_type == NET_IP6) ?
       cc->table : cf->c.global->def_tables[NET_IP6];
 
+  /* Generated IP lists are often already sorted. Number adjacent copies
+   * during validation, and rebuild all indices if the order ever breaks. */
+  int ordered = (CF->net_type == NET_IP4) || (CF->net_type == NET_IP6);
+  struct static_route *previous = NULL;
   uint count = 0;
+  cf->networks = 0;
   WALK_LIST(r, cf->routes)
   {
     count++;
@@ -537,9 +542,19 @@ static_postconfig(struct proto_config *CF)
 
     if ((r->mpls_label != (uint) -1) && !mc)
       cf_error("Route %N has MPLS label, but MPLS channel not specified", r->net);
+
+    if (ordered)
+    {
+      int order = previous ? net_compare(previous->net, r->net) : -1;
+      ordered = order <= 0;
+      r->index = order ? 0 : previous->index + 1;
+      cf->networks += (order < 0);
+      previous = r;
+    }
   }
 
-  static_index_routes(cf, count);
+  if (!ordered)
+    static_index_routes(cf, count);
 }
 
 static struct proto *
