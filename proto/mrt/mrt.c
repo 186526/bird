@@ -48,6 +48,10 @@
 #include "mrt.h"
 
 #include "nest/cli.h"
+/* A dump walks long runs without notifying other channels. */
+#ifndef RT_FEED_PREFETCH
+#define RT_FEED_PREFETCH 32
+#endif
 #include "nest/rt-prefetch.h"
 #include "lib/aux_worker.h"
 #include "filter/filter.h"
