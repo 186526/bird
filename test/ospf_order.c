@@ -1,7 +1,37 @@
 #include <assert.h>
 #include <stdio.h>
 #include "proto/ospf/topology.c"
+#include "proto/ospf/rt.c"
 #include "sysdep/unix/unix.h"
+
+static void
+check_shared_nexthops(struct ospf_proto *proto)
+{
+  struct ospf_sync_checks checks = {};
+  struct nexthop shared = { .weight = 1 };
+  struct nexthop changed = { .weight = 2 };
+  rta attrs = { .nh = shared, .source = RTS_OSPF_EXT2, .dest = RTD_UNICAST };
+  ort route = {
+    .n = { .nhs = &shared, .type = RTS_OSPF_EXT2, .metric2 = 100 },
+    .old_metric2 = 100, .old_rta = &attrs
+  };
+  assert(ospf_sync_unchanged(proto, &checks, &route, 0));
+  assert(checks.valid);
+  ort other = route;
+  assert(ospf_sync_unchanged(proto, &checks, &other, 0));
+  assert(!ospf_sync_unchanged(proto, &checks, &other, 1));
+  other.n.metric2++;
+  assert(!ospf_sync_unchanged(proto, &checks, &other, 0));
+  other = route;
+  other.n.nhs = &changed;
+  assert(!ospf_sync_unchanged(proto, &checks, &other, 0));
+
+  /* A new pass can reuse the scratch address for a different next hop. */
+  checks.valid = 0;
+  shared.weight++;
+  assert(!ospf_sync_unchanged(proto, &checks, &route, 0));
+  assert(!checks.valid);
+}
 
 static void
 verify(struct ospf_proto *proto)
@@ -54,6 +84,7 @@ run_check(int version2)
 {
   struct ospf_proto proto = { .ospf2 = version2, .router_id = 1 };
   pool *storage = rp_new(&root_pool, "test");
+  check_shared_nexthops(&proto);
   check_route_hints(&proto, storage);
   proto.gr = ospf_top_new(&proto, storage);
   s_init_list(&proto.lsal);

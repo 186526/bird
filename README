@@ -203,6 +203,12 @@ OSPF keeps an external route hint per advertisement position. A full
 prefix comparison guards each hit. Route deletion invalidates all hints.
 Run bash test/ospf_order.sh to check order, removal and duplicate prefixes.
 
+During one OSPF route sync, routes sharing the same next-hop list
+and cached attributes can reuse a successful next-hop check. Metrics,
+tag, router ID and source are checked on each route. A route update
+or withdrawal clears all hits before notifying other protocols.
+Run bash test/ospf_order.sh to check shared paths and forced reloads.
+
 Route ID allocation
 ===================
 

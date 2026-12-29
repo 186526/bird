@@ -2078,15 +2078,69 @@ add_cand(struct ospf_area *oa, struct top_hash_entry *en, struct top_hash_entry 
   }
 }
 
-static inline int
-ort_changed(ort *nf)
+/* An SPF tree shares next-hop lists between descendants. A positive check
+ * applies only to that exact list and cached RTA, until the next callback. */
+struct ospf_sync_checks {
+  u64 valid;
+  struct {
+    const rta *attrs;
+    const struct nexthop *nhs;
+  } slots[64];
+};
+
+static int
+ospf_validate_nexthops(struct ospf_proto *proto, struct nexthop *nh)
 {
-  rta *or = nf->old_rta;
-  return !or ||
-    (nf->n.metric1 != nf->old_metric1) || (nf->n.metric2 != nf->old_metric2) ||
-    (nf->n.tag != nf->old_tag) || (nf->n.rid != nf->old_rid) ||
-    (nf->n.type != or->source) || (RTD_UNICAST != or->dest) ||
-    !nexthop_same(nf->n.nhs, &or->nh);
+  for (; nh; nh = nh->next)
+  {
+    if (ipa_zero(nh->gw))
+      continue;
+
+    neighbor *nbr = neigh_find(&proto->p, nh->gw, nh->iface,
+			       (nh->flags & RNF_ONLINK) ? NEF_ONLINK : 0);
+
+    /* RFC 5838 2.5 Direct Interface Address */
+    if (ospf_is_v3(proto) && !nbr && ipa_is_ip4(nh->gw))
+    {
+      nh->flags |= RNF_ONLINK;
+      nbr = neigh_find(&proto->p, nh->gw, nh->iface, NEF_ONLINK);
+    }
+
+    if (!nbr || (nbr->scope == SCOPE_HOST))
+      return 0;
+  }
+  return 1;
+}
+
+static inline int
+ospf_sync_unchanged(struct ospf_proto *proto, struct ospf_sync_checks *checks,
+		    ort *route, int reload)
+{
+  rta *old = route->old_rta;
+  struct nexthop *nhs = route->n.nhs;
+  int same = !reload && old &&
+    (route->n.metric1 == route->old_metric1) && (route->n.metric2 == route->old_metric2) &&
+    (route->n.tag == route->old_tag) && (route->n.rid == route->old_rid) &&
+    (route->n.type == old->source) && (old->dest == RTD_UNICAST);
+  uint index = u32_hash(ptr_hash(old)) >> 26;
+  u64 bit = (u64) 1 << index;
+  if (same && (checks->valid & bit) && (checks->slots[index].attrs == old) &&
+      (checks->slots[index].nhs == nhs))
+    return 1;
+
+  if (!ospf_validate_nexthops(proto, nhs))
+  {
+    reset_ri(route);
+    return 0;
+  }
+
+  if (!same || !nexthop_same(nhs, &old->nh))
+    return 0;
+
+  checks->slots[index].attrs = old;
+  checks->slots[index].nhs = nhs;
+  checks->valid |= bit;
+  return 1;
 }
 
 static rta *
@@ -2133,12 +2187,52 @@ ospf_sync_attrs(struct ospf_proto *proto, const orta *route)
 }
 
 static void
+ospf_sync_route(struct ospf_proto *proto, struct ospf_sync_checks *checks,
+		ort *route, int reload)
+{
+  /* Remove configured stubnets but keep the entries. */
+  if (route->n.type && !route->n.nhs)
+  {
+    reset_ri(route);
+    route->keep = 1;
+  }
+
+  if (route->n.type && ospf_sync_unchanged(proto, checks, route, reload))
+    return;
+
+  if (!route->n.type && !route->old_rta)
+    return;
+
+  checks->valid = 0;
+  rte *entry = NULL;
+  rta *attrs = NULL;
+  if (route->n.type)
+  {
+    route->old_metric1 = route->n.metric1;
+    route->old_metric2 = route->n.metric2;
+    route->old_tag = route->n.tag;
+    route->old_rid = route->n.rid;
+
+    attrs = ospf_sync_attrs(proto, &route->n);
+    entry = rte_get_temp(attrs, proto->p.main_source);
+    DBG("Mod rte type %d - %N via %I on iface %s, met %d\n",
+	attrs->source, route->fn.addr, attrs->nh.gw, attrs->nh.iface ? attrs->nh.iface->name : "(none)", route->n.metric1);
+  }
+
+  rta_free(route->old_rta);
+  route->old_rta = attrs ? rta_clone(attrs) : NULL;
+  rte_update(&proto->p, route->fn.addr, entry);
+}
+
+static void
 rt_sync(struct ospf_proto *p, int have_stale)
 {
   struct top_hash_entry *en;
   struct fib_iterator fit;
   struct fib *fib = &p->rtf;
   struct ospf_area *oa;
+  struct ospf_sync_checks checks;
+  checks.valid = 0;
 
   /* This is used for forced reload of routes */
   int reload = (p->calcrt == 2);
@@ -2152,63 +2246,7 @@ again1:
   {
     ospf_prefetch_route(fib, hpos_);
 
-    /* Sanity check of next-hop addresses, failure should not happen */
-    if (nf->n.type)
-    {
-      struct nexthop *nh;
-      for (nh = nf->n.nhs; nh; nh = nh->next)
-	if (ipa_nonzero(nh->gw))
-	{
-	  neighbor *nbr = neigh_find(&p->p, nh->gw, nh->iface,
-				    (nh->flags & RNF_ONLINK) ? NEF_ONLINK : 0);
-
-	  /* According to RFC 5838 2.5 Direct Interface Address */
-	  if (ospf_is_v3(p) && !nbr && ipa_is_ip4(nh->gw))
-	  {
-	    nh->flags |= RNF_ONLINK;
-	    nbr = neigh_find(&p->p, nh->gw, nh->iface, NEF_ONLINK);
-	  }
-
-	  if (!nbr || (nbr->scope == SCOPE_HOST))
-	    { reset_ri(nf); break; }
-	}
-    }
-
-    /* Remove configured stubnets but keep the entries */
-    if (nf->n.type && !nf->n.nhs)
-    {
-      reset_ri(nf);
-      nf->keep = 1;
-    }
-
-    if (nf->n.type) /* Add the route */
-    {
-      if (reload || ort_changed(nf))
-      {
-	nf->old_metric1 = nf->n.metric1;
-	nf->old_metric2 = nf->n.metric2;
-	nf->old_tag = nf->n.tag;
-	nf->old_rid = nf->n.rid;
-
-	rta *a = ospf_sync_attrs(p, &nf->n);
-	rte *e = rte_get_temp(a, p->p.main_source);
-
-	rta_free(nf->old_rta);
-	nf->old_rta = rta_clone(a);
-
-	DBG("Mod rte type %d - %N via %I on iface %s, met %d\n",
-	    a->source, nf->fn.addr, a->nh.gw, a->nh.iface ? a->nh.iface->name : "(none)", nf->n.metric1);
-	rte_update(&p->p, nf->fn.addr, e);
-      }
-    }
-    else if (nf->old_rta)
-    {
-      /* Remove the route */
-      rta_free(nf->old_rta);
-      nf->old_rta = NULL;
-
-      rte_update(&p->p, nf->fn.addr, NULL);
-    }
+    ospf_sync_route(p, &checks, nf, reload);
 
     /* Remove unused rt entry, some special entries are persistent */
     if (!nf->n.type && !nf->external_rte && !nf->area_net && !nf->keep)

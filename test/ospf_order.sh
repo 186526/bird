@@ -12,7 +12,7 @@ read -ra arguments <<< "$link"
 objects=()
 for argument in "${arguments[@]}"; do
   case "$argument" in
-    obj/sysdep/unix/main.o|obj/proto/ospf/topology.o) ;;
+    obj/sysdep/unix/main.o|obj/proto/ospf/topology.o|obj/proto/ospf/rt.o) ;;
     obj/*.o|-l*) objects+=("$argument");;
   esac
 done
