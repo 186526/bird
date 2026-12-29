@@ -106,8 +106,10 @@ up to 384 bytes use per-size slabs in 16-byte steps. Larger records use
 a pool block. Routes without a list keep their label-specific slabs.
 Run bash test/rta_index.sh to check both storage paths and shared values.
 
-Linux scan repairs and first installs on eligible empty static-to-kernel
-tables can use BIRD_NETLINK_BATCH (16, 32 or 64 messages, at most 64 KiB).
+Linux scan repairs and initial static exports can use BIRD_NETLINK_BATCH
+(16, 32 or 64 messages, at most 64 KiB). A populated IP table can also
+contain direct, static, BGP and OSPF channels. Tables with recursive
+dependencies, subscribers or relaying channels use synchronous writes.
 Each request is matched to its acknowledgement before its sync bit is set.
 Missing acknowledgements disable batching and trigger another scan.
 Replacements and withdrawals drain pending installs first.

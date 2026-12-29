@@ -52,15 +52,22 @@ def check_scan(node, option, expected, failed):
         raise RuntimeError(f"{option} unexpected failed route IDs: {errors ^ failed}")
 
 
-def validate(node, family):
+def validate(node, family, shared=False):
     option = f"-{family}"
     # Two full batches even at width 64, plus a partial final batch.
     prefixes = [f"10.42.{index}.0/24" if family == 4 else f"2001:db8:{index:x}::/64"
                 for index in range(1, 136)]
     expected = set(prefixes)
     rules = config(family, prefixes).replace("static models {", "static models { disabled;")
+    retained = set()
+    if shared:
+        existing = "192.0.2.0/24" if family == 4 else "2001:db8:ffff::/64"
+        retained.add(existing)
+        expected.add(existing)
+        rules += f"protocol static prior {{ ipv{family}; route {existing} blackhole; }}\n"
     node.start("new", rules)
     node.lab.wait(lambda: "Pruning inherited routes" in node.log(), 10, "initial scan")
+    node.lab.wait(lambda: installed(node, option) == retained, 5, "initial routes")
     # Conflicting foreign routes cause EEXIST for just part of the batch.
     failed = set(prefixes[::17])
     for prefix in failed:
@@ -76,7 +83,7 @@ def validate(node, family):
     check_scan(node, option, expected, set())
     check_scan(node, option, expected, set())
     node.cli("disable models")
-    node.lab.wait(lambda: not installed(node, option), 5, "withdrawal after repair")
+    node.lab.wait(lambda: installed(node, option) == retained, 5, "withdrawal after repair")
     node.stop()
 
 
@@ -93,6 +100,7 @@ def main():
     try:
         for family in (4, 6):
             validate(lab.node(f"repair{family}"), family)
+            validate(lab.node(f"shared{family}"), family, shared=True)
     finally:
         lab.close()
 

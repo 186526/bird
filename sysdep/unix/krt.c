@@ -1032,15 +1032,28 @@ krt_preexport(struct channel *C, rte *e)
 }
 
 #if defined(CONFIG_LINUX_NETLINK) && defined(BIRD_NETLINK_BATCH)
-/* Only the synchronous initial walk of an empty, private static-to-kernel
- * table can postpone ACKs without another consumer observing pending IDs. */
-struct krt_proto *
-krt_static_begin(struct channel *source, uint networks)
+/* These channels queue exports or do not export. They do not relay a
+ * notification back into this table or inspect the kernel sync bitmap. */
+static bool
+krt_batch_peer(const struct channel *target)
 {
-  rtable *table = source->table;
-  if (networks < BIRD_NETLINK_BATCH || table->fib.entries || !rt_is_ip(table) ||
-      source->damping || source->in_limit.action || source->rx_limit.action ||
-      table->hostcache || !EMPTY_LIST(table->subscribers) || !EMPTY_LIST(table->flowspec_links))
+  switch (target->proto->proto->class)
+  {
+  case PROTOCOL_DIRECT:
+  case PROTOCOL_STATIC:
+  case PROTOCOL_BGP:
+  case PROTOCOL_OSPF:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static struct krt_proto *
+krt_batch_target(rtable *table)
+{
+  if (!rt_is_ip(table) || table->hostcache || !EMPTY_LIST(table->subscribers) ||
+      !EMPTY_LIST(table->flowspec_links))
     return NULL;
 
   struct krt_proto *kernel = NULL;
@@ -1048,7 +1061,7 @@ krt_static_begin(struct channel *source, uint networks)
   node *item;
   WALK_LIST2(target, item, table->channels, table_node)
   {
-    if (target == source)
+    if (krt_batch_peer(target))
       continue;
     if (kernel || target->proto->proto != &proto_unix_kernel ||
         target->out_limit.action || target->damping || target->out_table)
@@ -1057,7 +1070,18 @@ krt_static_begin(struct channel *source, uint networks)
   }
   if (!kernel || !kernel->initialized || kernel->static_feed)
     return NULL;
-  kernel->static_feed = 1;
+  return kernel;
+}
+
+struct krt_proto *
+krt_static_begin(struct channel *source, uint networks)
+{
+  if (networks < BIRD_NETLINK_BATCH || source->damping ||
+      source->in_limit.action || source->rx_limit.action)
+    return NULL;
+  struct krt_proto *kernel = krt_batch_target(source->table);
+  if (kernel)
+    kernel->static_feed = 1;
   return kernel;
 }
 
