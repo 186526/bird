@@ -419,7 +419,7 @@ evpn_receive_imet(struct evpn_proto *p, const net_addr_evpn_imet *n0, rte *new)
 }
 
 static void
-evpn_rt_notify(struct proto *P, struct channel *c0 UNUSED, net *net, rte *new, rte *old UNUSED)
+evpn_rt_notify(struct proto *P, struct channel *c0, net *net, rte *new, rte *old UNUSED)
 {
   struct evpn_proto *p = (void *) P;
   const net_addr *n = net->n.addr;
@@ -427,6 +427,8 @@ evpn_rt_notify(struct proto *P, struct channel *c0 UNUSED, net *net, rte *new, r
   switch (n->type)
   {
   case NET_ETH:
+    if (new)
+      fib_hint_feed(&p->evpn_channel->table->fib, &c0->table->fib);
     evpn_announce_mac(p, (const net_addr_eth *) n, new);
     return;
 
@@ -434,6 +436,8 @@ evpn_rt_notify(struct proto *P, struct channel *c0 UNUSED, net *net, rte *new, r
     switch (((const net_addr_evpn *) n)->subtype)
     {
     case NET_EVPN_MAC:
+      if (new)
+        fib_hint_feed(&p->eth_channel->table->fib, &c0->table->fib);
       evpn_receive_mac(p, (const net_addr_evpn_mac *) n, new);
       return;
 
