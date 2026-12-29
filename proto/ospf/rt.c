@@ -11,7 +11,7 @@
 #include "ospf.h"
 
 static void add_cand(struct ospf_area *oa, struct top_hash_entry *en, struct top_hash_entry *par, u32 dist, int i, uint data, uint lif, uint nif);
-static void rt_sync(struct ospf_proto *p);
+static void rt_sync(struct ospf_proto *p, int have_stale);
 
 
 static inline void reset_ri(ort *ort)
@@ -772,7 +772,7 @@ link_back(struct ospf_area *oa, struct top_hash_entry *en,
 
 /* RFC 2328 16.2. calculating inter-area routes */
 static void
-ospf_rt_sum(struct ospf_area *oa)
+ospf_rt_sum(struct ospf_area *oa, int have_summary)
 {
   struct ospf_proto *p = oa->po;
   struct top_hash_entry *en;
@@ -783,6 +783,9 @@ ospf_rt_sum(struct ospf_area *oa)
   u8 pxopts;
 
   OSPF_TRACE(D_EVENTS, "Starting routing table calculation for inter-area (area %R)", oa->areaid);
+
+  if (!have_summary)
+    return;
 
   WALK_SLIST(en, p->lsal)
   {
@@ -1634,10 +1637,17 @@ ospf_prefetch_route(struct fib *fib, uint slot)
   }
 }
 
-/* Cleanup of routing tables and data */
-void
+/* Summary LSAs are consumed before ABR origination. Only the reset walk
+ * marks old calculations stale, even when route callbacks originate LSAs. */
+struct ospf_spf_inputs {
+  int have_summary;
+  int have_stale;
+};
+
+static struct ospf_spf_inputs
 ospf_rt_reset(struct ospf_proto *p)
 {
+  struct ospf_spf_inputs inputs = {};
   struct ospf_area *oa;
   struct top_hash_entry *en;
 
@@ -1661,6 +1671,9 @@ ospf_rt_reset(struct ospf_proto *p)
 
     if (en->mode == LSA_M_RTCALC)
       en->mode = LSA_M_RTCALC_STALE;
+
+    inputs.have_stale |= en->mode == LSA_M_RTCALC_STALE;
+    inputs.have_summary |= (en->lsa_type == LSA_T_SUM_NET) || (en->lsa_type == LSA_T_SUM_RT);
   }
 
   WALK_LIST(oa, p->area_list)
@@ -1690,6 +1703,8 @@ ospf_rt_reset(struct ospf_proto *p)
       FIB_WALK_END;
     }
   }
+
+  return inputs;
 }
 
 /**
@@ -1711,18 +1726,18 @@ ospf_rt_spf(struct ospf_proto *p)
   OSPF_TRACE(D_EVENTS, "Starting routing table calculation");
 
   /* 16. (1) */
-  ospf_rt_reset(p);
+  struct ospf_spf_inputs inputs = ospf_rt_reset(p);
 
   /* 16. (2) */
   WALK_LIST(oa, p->area_list)
     ospf_rt_spfa(oa);
 
   /* 16. (3) */
-  ospf_rt_sum(ospf_main_area(p));
+  ospf_rt_sum(ospf_main_area(p), inputs.have_summary);
 
   /* 16. (4) */
   WALK_LIST(oa, p->area_list)
-    if (oa->trcap && (oa->areaid != 0))
+    if (inputs.have_summary && oa->trcap && (oa->areaid != 0))
       ospf_rt_sum_tr(oa);
 
   if (p->areano > 1)
@@ -1734,7 +1749,7 @@ ospf_rt_spf(struct ospf_proto *p)
   if (p->areano > 1)
     ospf_rt_abr2(p);
 
-  rt_sync(p);
+  rt_sync(p, inputs.have_stale);
   lp_flush(p->nhpool);
 
   p->calcrt = 0;
@@ -2071,7 +2086,7 @@ ospf_sync_attrs(struct ospf_proto *proto, const orta *route)
 }
 
 static void
-rt_sync(struct ospf_proto *p)
+rt_sync(struct ospf_proto *p, int have_stale)
 {
   struct top_hash_entry *en;
   struct fib_iterator fit;
@@ -2180,6 +2195,9 @@ again2:
   }
 
   /* Cleanup stale LSAs */
+  if (!have_stale)
+    return;
+
   WALK_SLIST(en, p->lsal)
     if (en->mode == LSA_M_RTCALC_STALE)
       ospf_flush_lsa(p, en);
