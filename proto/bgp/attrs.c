@@ -1909,8 +1909,9 @@ struct bgp_origin_slot {
   struct bgp_bucket *bucket;
   u32 source_id;
   byte from_bgp;
+  byte same_link;
+  byte same_gateway;
   btime generation;
-  uint interface;
 };
 
 uint
@@ -2473,8 +2474,8 @@ bgp_update_attrs(struct bgp_proto *p, struct bgp_channel *c, rte *e, ea_list *at
 }
 
 /* Only cache shared unicast attributes after export filtering. In particular,
- * a direct BGP source can change the next hop when its interface changes.
- * Restrict transit reuse to multihop external sources with no such link. */
+ * match the interface comparisons in bgp_use_next_hop() and bgp_use_gateway()
+ * without keeping interface pointers alive or relying on reusable indices. */
 static struct bgp_origin_slot *
 bgp_origin_lookup(struct bgp_proto *peer, struct bgp_channel *channel, rte *route)
 {
@@ -2493,11 +2494,14 @@ bgp_origin_lookup(struct bgp_proto *peer, struct bgp_channel *channel, rte *rout
       attrs->hostentry || attrs->nh.labels || attrs->nh.next)
     return NULL;
 
+  struct iface *incoming = NULL;
   if (source->proto == &proto_bgp)
   {
     struct bgp_proto *from = (void *) source;
-    if (from->is_interior || from->neigh)
+    if (from->is_interior)
       return NULL;
+    if (from->neigh)
+      incoming = from->neigh->iface;
   }
   else if (attrs->source != RTS_STATIC)
     return NULL;
@@ -2507,12 +2511,13 @@ bgp_origin_lookup(struct bgp_proto *peer, struct bgp_channel *channel, rte *rout
 
   channel->origin_lookups++;
   struct bgp_origin_slot *slot = &channel->origins[attrs->hash_key % BGP_ORIGIN_SLOTS];
-  struct iface *link = peer->neigh ? peer->neigh->iface : NULL;
-  uint interface = link ? link->index : 0;
+  int same_link = peer->neigh && (peer->neigh->iface == incoming);
+  int same_gateway = peer->neigh && (peer->neigh->iface == attrs->nh.iface);
   if ((slot->attrs != attrs) || (slot->source_id != route->src->global_id) ||
       (slot->from_bgp != (source->proto == &proto_bgp)) ||
       (slot->bucket && bgp_bucket_empty(slot->bucket)) ||
-      (slot->generation != source->last_state_change) || (slot->interface != interface))
+      (slot->generation != source->last_state_change) ||
+      (slot->same_link != same_link) || (slot->same_gateway != same_gateway))
   {
     /* A pinned immutable RTA has passed both checks at insertion. */
     if (bgp_find_attr(attrs->eattrs, BA_AIGP) || bgp_find_attr(attrs->eattrs, BA_MPLS_LABEL_STACK))
@@ -2520,7 +2525,8 @@ bgp_origin_lookup(struct bgp_proto *peer, struct bgp_channel *channel, rte *rout
 
     bgp_forget_origin(slot);
     slot->generation = source->last_state_change;
-    slot->interface = interface;
+    slot->same_link = same_link;
+    slot->same_gateway = same_gateway;
   }
   return slot;
 #endif

@@ -212,6 +212,39 @@ check_communities(void)
   tmp_flush();
 }
 
+static void
+check_direct_origin(void)
+{
+  struct iface first = { .index = 5 }, replacement = { .index = 5 };
+  struct neighbor incoming = { .iface = &first }, outgoing = { .iface = &first };
+  struct bgp_proto peer = { .neigh = &outgoing };
+  struct bgp_proto from = { .p.proto = &proto_bgp, .p.proto_state = PS_UP, .neigh = &incoming };
+  struct bgp_channel_config config = {};
+  struct bgp_channel channel = { .pool = rp_new(&root_pool, "direct"), .cf = &config,
+                                .afi = BGP_AF_IPV4, .c.net_type = NET_IP4 };
+  struct rte_src owner = { .global_id = 2, .proto = &from.p };
+  rta attrs = { .cached = 1, .uc = 2, .source = RTS_BGP, .nh.iface = &first };
+  rte route = { .src = &owner, .attrs = &attrs };
+  bgp_tx_init(&channel);
+  struct bgp_bucket pending = { .queue = channel.txq, .compact = 1 };
+  net_addr_union prefix = network(NET_IP4, 1);
+  bgp_tx_put(&channel, &pending, &prefix.n);
+  struct bgp_origin_slot *slot = bgp_origin_lookup(&peer, &channel, &route);
+  assert(slot && !slot->bucket);
+  bgp_origin_bind(&channel, slot, &pending, &route);
+  assert(bgp_origin_lookup(&peer, &channel, &route)->bucket == &pending);
+  incoming.iface = &replacement;
+  assert(!bgp_origin_lookup(&peer, &channel, &route)->bucket && attrs.uc == 2);
+  from.neigh = NULL;
+  slot = bgp_origin_lookup(&peer, &channel, &route);
+  bgp_origin_bind(&channel, slot, &pending, &route);
+  outgoing.iface = &replacement;
+  assert(!bgp_origin_lookup(&peer, &channel, &route)->bucket && attrs.uc == 2);
+  from.is_interior = 1;
+  assert(!bgp_origin_lookup(&peer, &channel, &route));
+  rfree(channel.pool);
+}
+
 int main(void)
 {
   resource_init();
@@ -224,6 +257,7 @@ int main(void)
   check_interleaved_walk(NET_IP6);
   check_equal_hash();
   check_communities();
+  check_direct_origin();
   check_origin_lifetime(NET_IP4);
   check_origin_lifetime(NET_IP6);
   puts("PASS origin lifetimes");
