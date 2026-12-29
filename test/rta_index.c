@@ -17,6 +17,38 @@ get_attribute(uint metric, byte flags)
   return rta_lookup(&key);
 }
 
+static rta *
+edited_metric(uint value)
+{
+  struct ea_one_attr_list base = {
+    .l.count = 1,
+    .a = { .id = EA_GEN_IGP_METRIC, .type = EAF_TYPE_INT, .u.data = 10 }
+  };
+  struct ea_one_attr_list edit = {
+    .l = { .next = &base.l, .count = 1 },
+    .a = { .id = EA_GEN_IGP_METRIC, .type = EAF_TYPE_INT, .u.data = value,
+           .originated = 1, .fresh = 1 }
+  };
+  rta key = { .source = RTS_STATIC, .eattrs = &edit.l };
+  return rta_lookup(&key);
+}
+
+static void
+check_edits(void)
+{
+  rta *first = edited_metric(42);
+  assert(first->eattrs->count == 1 && first->eattrs->attrs[0].u.data == 42);
+  assert(!first->eattrs->attrs[0].fresh && !first->eattrs->attrs[0].originated);
+  rta *same = edited_metric(42);
+  assert(first == same && first->uc == 2);
+  rta_free(same);
+  rta *other = edited_metric(17);
+  assert(other != first && other->eattrs->attrs[0].u.data == 17);
+  rta_free(other);
+  rta_free(first);
+  assert(!rta_cache_count);
+}
+
 static void
 check_collisions(void)
 {
@@ -107,6 +139,7 @@ main(void)
   ev_init_list(&global_work_list);
   log_switch(1, NULL, NULL);
   rta_init();
+  check_edits();
   check_collisions();
   check_resize();
   check_churn();

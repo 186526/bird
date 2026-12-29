@@ -639,10 +639,34 @@ ea_get_int(ea_list *e, unsigned id, uintptr_t def)
   return a->u.data;
 }
 
+/* Policy edits precede an already sorted tail. Insert from the right and
+ * keep newer values first when IDs match, as required by ea_do_prune(). */
+static inline void
+ea_sort_short(ea_list *list)
+{
+  for (uint pos = list->count; pos > 1; pos--)
+  {
+    uint index = pos - 2;
+    eattr edited = list->attrs[index];
+    while ((index + 1 < list->count) && (edited.id > list->attrs[index + 1].id))
+    {
+      list->attrs[index] = list->attrs[index + 1];
+      index++;
+    }
+    list->attrs[index] = edited;
+  }
+}
+
 static inline void
 ea_do_sort(ea_list *e)
 {
   unsigned n = e->count;
+  if (n <= 12)
+  {
+    ea_sort_short(e);
+    return;
+  }
+
   eattr *a = e->attrs;
   eattr *b = alloca(n * sizeof(eattr));
   unsigned s, ss;
