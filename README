@@ -68,6 +68,31 @@ For the large-table Linux build, use a fresh source checkout and run
       CC="clang -std=gnu23 -DRTA_INDEX_SWISS -DBIRD_NETLINK_BATCH=16 -DBIRD_FC_NO_PREFETCH"
     make -j4
 
+For a profile-guided host build, start with the Linux configuration
+above. Use the same Clang version, target and feature flags for both
+builds. Set profile to an absolute path outside the source tree.
+Use a fresh build directory or clean between changes of compiler flags.
+
+    profile=$(mktemp -d)
+    cc="clang -std=gnu23 -DRTA_INDEX_SWISS -DBIRD_NETLINK_BATCH=16 -DBIRD_FC_NO_PREFETCH"
+    make clean
+    make -j4 CC="$cc" obj/plugins/dummy.so obj/plugins/llvm-aot.so obj/plugins/bird-llvm-compile
+    make -j4 CC="$cc -fprofile-generate=$profile/raw" bird birdc
+
+Exercise the instrumented daemon in isolated network namespaces using
+representative imports, filters, route changes and exports. Shut each
+daemon down normally to flush its profile. Then run
+
+    llvm-profdata merge -o "$profile/host.profdata" "$profile/raw"
+    make clean
+    make -j4 CC="$cc"
+    make -B -j4 CC="$cc -fprofile-use=$profile/host.profdata" bird birdc
+
+The profile guides host code generation only. Keep the filter compiler
+and its plugins from the regular build. Warm the filter cache with that
+specific daemon version before measuring steady-state execution. Check
+the resulting tree with make test and test/compiler.py in a namespace.
+
 The default attribute index keeps its 32768-bucket ceiling. RTA_INDEX_DYNAMIC
 allows the chains to grow within a 16 MiB index budget, including rebuilds.
 The large-table build selects RTA_INDEX_SWISS for 16-slot groups
