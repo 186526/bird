@@ -1602,8 +1602,52 @@ same_edit(const eattr *edit, const eattr *cached)
     adata_same(edit->u.ptr, cached->u.ptr);
 }
 
+static rta *rta_lookup_normalized(rta *key, int edited);
+
+/* The cached tail is already ordered. Keep edits ahead of the old values
+ * for equal IDs so pruning inherits the original provenance. */
+static inline void
+ea_merge_edits(ea_list *result, const ea_list *base, const eattr **edits, uint count)
+{
+  ASSERT((base->flags & EALF_SORTED) && !base->next);
+  uint first = (count == 2) && (edits[1]->id < edits[0]->id);
+  eattr *out = result->attrs;
+  uint pos = 0;
+  for (uint index = 0; index < count; index++)
+  {
+    const eattr *edit = edits[index ^ first];
+    while (pos < base->count && base->attrs[pos].id < edit->id)
+      *out++ = base->attrs[pos++];
+    *out++ = *edit;
+  }
+  memcpy(out, base->attrs + pos, (base->count - pos) * sizeof(eattr));
+  *result = (ea_list) { .count = base->count + count, .flags = EALF_SORTED };
+  ea_do_prune(result);
+  ea_sort(result);
+}
+
+static rta *
+rta_lookup_edits(const rta *base, ea_list *pending, const eattr **edits, uint count)
+{
+  /* The caller retains base through lookup. Only a cache miss needs an
+   * owned copy of the additional next hops, made by rta_copy(). */
+  rta *copy = alloca(RTA_MAX_SIZE);
+  memcpy(copy, base, rta_size(base));
+  copy->cached = 0;
+  copy->uc = 0;
+  if (count && base->eattrs && base->eattrs->count <= 16)
+  {
+    copy->eattrs = alloca(sizeof(ea_list) + (base->eattrs->count + count) * sizeof(eattr));
+    ea_merge_edits(copy->eattrs, base->eattrs, edits, count);
+    return rta_lookup_normalized(copy, 1);
+  }
+
+  copy->eattrs = pending;
+  return rta_lookup(copy);
+}
+
 rta *
-rta_apply_edits(rta *base, ea_list *pending, linpool *pool)
+rta_apply_edits(rta *base, ea_list *pending, linpool *pool UNUSED)
 {
   ASSERT(base->cached);
   const eattr *edits[2];
@@ -1624,9 +1668,7 @@ rta_apply_edits(rta *base, ea_list *pending, linpool *pool)
       ((count == 1) || same_edit(edits[1], edit_cache.values[1])))
     return rta_clone(edit_cache.result);
 
-  rta *copy = rta_do_cow(base, pool);
-  copy->eattrs = pending;
-  rta *result = rta_lookup(copy);
+  rta *result = rta_lookup_edits(base, pending, edits, count);
   if (count)
   {
     edit_cache.base = base;
@@ -1662,14 +1704,18 @@ rta_remember(rta *attrs, int edited)
 rta *
 rta_lookup(rta *o)
 {
-  rta *r;
-  uint h;
-
   ASSERT(!o->cached);
   int edited = o->eattrs && o->eattrs->next;
   if (o->eattrs)
     ea_normalize(o->eattrs);
+  return rta_lookup_normalized(o, edited);
+}
 
+static rta *
+rta_lookup_normalized(rta *o, int edited)
+{
+  rta *r;
+  uint h;
   if (edited && last_edited && rta_same(last_edited, o))
   {
     RTA_COUNT(rta_record_depth(0, 1));

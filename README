@@ -142,6 +142,13 @@ are released before the slot is cleared. Withdrawals return their
 slots directly to the slab. Run obj/nest/rt-fib_test to check reuse
 across sources, route IDs and withdrawals.
 
+Policy edits on cached attributes borrow the original next hops only
+during lookup. New cache entries own a separate copy. For one or two
+distinct assignments and up to 16 cached attributes, BIRD merges the
+assignments into the ordered list before pruning equal IDs. Run
+bash test/rta_index.sh to compare with general normalization and check
+the retained MPLS next hops after releasing the input.
+
 Babel checks the next prefix in each neighbour's existing route list
 before searching the table. Run python3 -B test/babel_expiry.py in an
 isolated network namespace to check reordering, retraction and expiry.

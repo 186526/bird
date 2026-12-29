@@ -78,6 +78,72 @@ check_pending(void)
 }
 
 static void
+check_edit_order(bool reverse)
+{
+  linpool *pool = lp_new(&root_pool);
+  rta *key = lp_allocz(pool, RTA_MAX_SIZE);
+  key->source = RTS_BGP;
+  key->dest = RTD_UNICAST;
+  key->nh.labels = 2;
+  key->nh.label[0] = 101;
+  key->nh.label[1] = 102;
+  key->nh.next = lp_allocz(pool, NEXTHOP_MAX_SIZE);
+  key->nh.next->labels = 1;
+  key->nh.next->label[0] = 201;
+  const uint pref = EA_CODE(PROTOCOL_BGP, 5);
+  const uint community = EA_CODE(PROTOCOL_BGP, 8);
+  ea_set_attr_u32(&key->eattrs, pool, pref, 0, EAF_TYPE_INT, 100);
+  rta *base = rta_lookup(key);
+
+  ea_list *pending = base->eattrs;
+  adata *values = lp_alloc_adata(pool, sizeof(u32));
+  memset(values->data, 0x55, values->length);
+  for (uint pos = 0; pos < 2; pos++)
+  {
+    eattr *edit = (pos == reverse) ?
+      ea_set_attr(&pending, pool, pref, 0, EAF_TYPE_INT, 200) :
+      ea_set_attr(&pending, pool, community, 0, EAF_TYPE_INT_SET, (uintptr_t) values);
+    edit->fresh = edit->originated = 1;
+  }
+
+  rta *actual = rta_apply_edits(base, pending, pool);
+  key->eattrs = pending;
+  rta *reference = rta_lookup(key);
+  assert(actual == reference && actual->uc == 2);
+  assert(ea_get_int(base->eattrs, pref, 0) == 100);
+  rta_free(reference);
+  rta_free(base);
+  rfree(pool);
+
+  assert(actual->nh.labels == 2 && actual->nh.label[1] == 102);
+  assert(actual->nh.next->labels == 1 && actual->nh.next->label[0] == 201);
+  eattr *updated = ea_find(actual->eattrs, pref);
+  eattr *added = ea_find(actual->eattrs, community);
+  assert(!updated->fresh && !updated->originated && updated->u.data == 200);
+  assert(!added->fresh && added->originated && added->u.ptr->data[3] == 0x55);
+  rta_free(actual);
+  assert(!rta_cache_count);
+}
+
+static void
+check_empty_edit(void)
+{
+  linpool *pool = lp_new(&root_pool);
+  rta key = { .source = RTS_STATIC };
+  rta *base = rta_lookup(&key);
+  eattr *metric = ea_set_attr(&key.eattrs, pool, EA_GEN_IGP_METRIC, 0, EAF_TYPE_INT, 42);
+  metric->fresh = metric->originated = 1;
+  rta *actual = rta_apply_edits(base, key.eattrs, pool);
+  rta *reference = rta_lookup(&key);
+  assert(actual == reference && actual->eattrs->attrs[0].fresh);
+  rta_free(reference);
+  rta_free(actual);
+  rta_free(base);
+  rfree(pool);
+  assert(!rta_cache_count);
+}
+
+static void
 check_storage(uint labels, uint length)
 {
   linpool *pool = lp_new(&root_pool);
@@ -211,6 +277,9 @@ main(void)
   rta_init();
   check_edits();
   check_pending();
+  check_empty_edit();
+  check_edit_order(false);
+  check_edit_order(true);
   check_storage(0, 24);
   check_storage(1, 24);
   check_storage(MPLS_MAX_LABEL_STACK, 512);
