@@ -586,6 +586,9 @@ static_start(struct proto *P)
   /* We have to go UP before routes could be installed */
   proto_notify_state(P, PS_UP);
 
+  if (P->main_channel->in_filter == FILTER_ACCEPT)
+    fib_reserve_empty(&P->main_channel->table->fib, cf->networks);
+
   WALK_LIST(r, cf->routes)
     static_add_rte(p, r);
 
@@ -677,6 +680,7 @@ static_index_routes(struct static_config *cf)
 
   qsort(buf, num, sizeof(struct static_route *), srt_compare_qsort);
 
+  cf->networks = 0;
   /* Compute proper indexes - sequential for routes with same network */
   for (i = 0, v = 0, rt = NULL; i < num; i++, v++)
   {
@@ -685,6 +689,7 @@ static_index_routes(struct static_config *cf)
 
     rt = buf[i];
     rt->index = v;
+    cf->networks += !v;
   }
 
   xfree(buf);

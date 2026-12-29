@@ -15,6 +15,7 @@
 
 struct static_config {
   struct proto_config c;
+  uint networks;                         /* Distinct destinations */
   list routes;				/* List of static routes (struct static_route) */
   int check_link;			/* Whether iface link state is used */
   struct rtable_config *igp_table_ip4;	/* Table for recursive IPv4 next hop lookups */

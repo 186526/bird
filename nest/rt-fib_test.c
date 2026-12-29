@@ -341,6 +341,30 @@ t_fib_head_delete(void)
   return 1;
 }
 
+static int
+t_fib_reserve(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  pool *storage = rp_new(&root_pool, "reserved FIB");
+  struct fib table;
+  fib_init(&table, storage, NET_IP4, sizeof(struct test_node), OFFSETOF(struct test_node, n), 0, NULL);
+  uint original = table.hash_size;
+  fib_reserve_empty(&table, table.entries_max + 1);
+  bt_assert(table.hash_size == original);
+  fib_reserve_empty(&table, 50000);
+  uint reserved = table.hash_size;
+  bt_assert(reserved > original && table.entries_max >= 50000);
+  net_addr_ip4 key = NET_ADDR_IP4(_MI4(0x0a000001), 32);
+  void *node = fib_get(&table, (net_addr *) &key);
+  fib_reserve_empty(&table, 500000);
+  bt_assert(table.hash_size == reserved && fib_find(&table, (net_addr *) &key) == node);
+  fib_free(&table);
+  rfree(storage);
+  bt_bird_cleanup();
+  return 1;
+}
+
 static int UNUSED
 t_bench_fib_datasets(void)
 {
@@ -362,6 +386,7 @@ int
 main(int argc, char *argv[])
 {
   bt_init(argc, argv);
+  bt_test_suite(t_fib_reserve, "Reserve only empty tables");
 
   bt_test_suite(t_match_random_net, "Testing random prefix matching");
   bt_test_suite(t_fib_walk, "Testing FIB_WALK() on random FIB");
