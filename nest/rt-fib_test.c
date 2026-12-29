@@ -424,6 +424,16 @@ t_fib_merge_chains(void)
     bt_assert(routes[pos]->n.next == ((pos == 7) ? NULL : &routes[pos + 1]->n));
   }
   bt_assert(table.entries == 6);
+  fit_put(&cursor, &routes[4]->n);
+  fib_reserve(&table, 5000);
+  bt_assert(table.hash_order == 12 && fit_get(&table, &cursor) == &routes[4]->n);
+  bt_assert(cursor.hash == 2 && !table.hash_table[0]);
+  for (uint pos = 2; pos < ARRAY_SIZE(keys); pos += 2)
+  {
+    bt_assert(table.hash_table[pos / 2] == &routes[pos]->n);
+    bt_assert(routes[pos]->n.next == &routes[pos + 1]->n);
+    bt_assert(!routes[pos + 1]->n.next);
+  }
   rfree(storage);
   bt_bird_cleanup();
   return 1;

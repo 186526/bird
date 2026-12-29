@@ -116,6 +116,9 @@ On shrink the FIB joins adjacent hash chains in order. It derives the
 new lower bound from the first occupied bucket and its existing bound.
 The index keeps the same node addresses and suspended readers.
 
+On growth the FIB splits sorted chains only at new bucket boundaries.
+Run obj/nest/rt-fib_test to check reader migration and chain order.
+
 Large cross-table feeds can combine two bucket rebuilds on insertion.
 The destination must have at least 16384 buckets and more than twice
 as many entries as buckets. The source must have at least 16 times as

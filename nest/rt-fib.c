@@ -227,52 +227,45 @@ fib_shrink(struct fib *table)
   fib_ht_free(old);
 }
 
-static void
-fib_rehash(struct fib *f, int step)
+/* Bucket order is a prefix of the full hash order. Each child bucket
+ * is one contiguous run, so only links crossing a boundary change. */
+static inline void
+fib_split_chain(struct fib *table, struct fib_node *node)
 {
-  unsigned old, new, oldn, newn, ni, nh;
-  struct fib_node **n, *e, *x, **t, **m, **h;
-
-  old = f->hash_order;
-  oldn = f->hash_size;
-  new = old + step;
-  m = h = f->hash_table;
-  DBG("Re-hashing FIB from order %d to %d\n", old, new);
-  f->hash_order = new;
-  fib_ht_alloc(f);
-  t = n = f->hash_table;
-  newn = f->hash_size;
-  ni = 0;
-
-  while (oldn--)
+  struct fib_node *previous = NULL;
+  uint last = ~0u;
+  for (; node; node = node->next)
+  {
+    u32 hash = net_hash(node->addr);
+    uint index = hash >> table->hash_shift;
+    if (index != last)
     {
-      if (oldn >= 16)
-        __builtin_prefetch(h[16]);
-      x = *h++;
-      while (e = x)
-	{
-	  x = e->next;
-	  u32 hash = net_hash(e->addr);
-	  nh = hash >> f->hash_shift;
-	  while (nh > ni)
-	    {
-	      *t = NULL;
-	      ni++;
-	      t = ++n;
-	    }
-	  if (t == n)
-	    fib_bounds(f)[ni] = fib_tag(f, hash);
-	  *t = e;
-	  t = &e->next;
-	}
+      if (previous)
+        previous->next = NULL;
+      table->hash_table[index] = node;
+      fib_bounds(table)[index] = fib_tag(table, hash);
+      last = index;
     }
-  while (ni < newn)
-    {
-      *t = NULL;
-      ni++;
-      t = ++n;
-    }
-  fib_ht_free(m);
+    previous = node;
+  }
+}
+
+static void
+fib_expand(struct fib *table, uint step)
+{
+  struct fib_node **old = table->hash_table;
+  uint count = table->hash_size;
+  table->hash_order += step;
+  fib_ht_alloc(table);
+  memset(table->hash_table, 0, table->hash_size * sizeof(*table->hash_table));
+
+  for (uint pos = 0; pos < count; pos++)
+  {
+    if (pos + 16 < count)
+      __builtin_prefetch(old[pos + 16]);
+    fib_split_chain(table, old[pos]);
+  }
+  fib_ht_free(old);
 }
 
 static void
@@ -284,13 +277,13 @@ fib_grow(struct fib *table)
   {
     /* Only the destination's own growth triggers a rebuild. Never reserve
      * the full source size for a VRF that may import a small subset. */
-    fib_rehash(table, 2 * HASH_HI_STEP);
+    fib_expand(table, 2 * HASH_HI_STEP);
     /* Occupancy starts at 1/8. Avoid shrinking on the first withdrawal. */
     table->entries_min = table->entries / 2;
     return;
   }
 
-  fib_rehash(table, MIN(step, HASH_HI_MAX - order));
+  fib_expand(table, MIN(step, HASH_HI_MAX - order));
 }
 
 /* Skip intermediate table copies for a known initial load. Follow normal
@@ -307,7 +300,7 @@ fib_reserve(struct fib *fib, uint networks)
 
   if (fib->entries)
   {
-    fib_rehash(fib, order - fib->hash_order);
+    fib_expand(fib, order - fib->hash_order);
     return;
   }
 
@@ -864,7 +857,7 @@ int main(void)
   fit_init(&i, &f);
   dump("iter init");
 
-  fib_rehash(&f, HASH_LO_STEP);
+  fib_expand(&f, HASH_LO_STEP);
   dump("rehash up");
 
   fib_shrink(&f);
