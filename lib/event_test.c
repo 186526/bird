@@ -17,6 +17,35 @@
 #include "nest/iface.h"
 #include "nest/route.h"
 
+#ifdef USE_PTHREADS
+#include <pthread.h>
+#include "lib/timer.h"
+
+static void *
+check_worker_clock(void *data)
+{
+  timeloop_set_current(data);
+  return current_time() == 77 ? data : NULL;
+}
+
+static int
+t_event_clock(void)
+{
+  timer_init();
+  btime now = current_time();
+  struct timeloop worker = { .last_time = 77 };
+  pthread_t thread;
+  void *result = NULL;
+  if (pthread_create(&thread, NULL, check_worker_clock, &worker))
+    return 0;
+  if (pthread_join(thread, &result))
+    return 0;
+  bt_assert(result == &worker);
+  bt_assert(current_time() == now);
+  return 1;
+}
+#endif
+
 #define MAX_NUM 4
 
 int event_check_points[MAX_NUM];
@@ -81,6 +110,9 @@ main(int argc, char *argv[])
 {
   bt_init(argc, argv);
 
+#ifdef USE_PTHREADS
+  bt_test_suite(t_event_clock, "A worker clock does not replace the main event clock.");
+#endif
   bt_test_suite(t_ev_run_list, "Schedule and run 3 events in right order.");
 
   return bt_exit_value();

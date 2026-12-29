@@ -52,8 +52,25 @@ struct birdloop
  *	Current thread context
  */
 
+#ifdef HAVE_THREAD_LOCAL
+static _Thread_local struct birdloop *thread_loop;
+
+static inline struct birdloop *
+birdloop_current(void)
+{
+  return thread_loop;
+}
+
+static inline void
+birdloop_set_current(struct birdloop *loop)
+{
+  thread_loop = loop;
+  timeloop_set_current(loop ? &loop->time : &main_timeloop);
+}
+
+static inline void birdloop_init_current(void) { }
+#else
 static pthread_key_t current_loop_key;
-extern pthread_key_t current_time_key;
 
 static inline struct birdloop *
 birdloop_current(void)
@@ -65,7 +82,7 @@ static inline void
 birdloop_set_current(struct birdloop *loop)
 {
   pthread_setspecific(current_loop_key, loop);
-  pthread_setspecific(current_time_key, loop ? &loop->time : &main_timeloop);
+  timeloop_set_current(loop ? &loop->time : &main_timeloop);
 }
 
 static inline void
@@ -73,6 +90,7 @@ birdloop_init_current(void)
 {
   pthread_key_create(&current_loop_key, NULL);
 }
+#endif
 
 
 /*

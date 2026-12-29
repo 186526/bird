@@ -44,8 +44,34 @@ struct timeloop main_timeloop;
 
 #include <pthread.h>
 
-/* Data accessed and modified from proto/bfd/io.c */
-pthread_key_t current_time_key;
+#ifdef HAVE_THREAD_LOCAL
+static _Thread_local struct timeloop *thread_time;
+
+static inline struct timeloop *
+timeloop_current(void)
+{
+  return thread_time;
+}
+
+void
+timeloop_set_current(struct timeloop *loop)
+{
+  thread_time = loop;
+}
+
+static inline void
+timeloop_init_current(void)
+{
+  timeloop_set_current(&main_timeloop);
+}
+#else
+static pthread_key_t current_time_key;
+
+void
+timeloop_set_current(struct timeloop *loop)
+{
+  pthread_setspecific(current_time_key, loop);
+}
 
 static inline struct timeloop *
 timeloop_current(void)
@@ -57,8 +83,9 @@ static inline void
 timeloop_init_current(void)
 {
   pthread_key_create(&current_time_key, NULL);
-  pthread_setspecific(current_time_key, &main_timeloop);
+  timeloop_set_current(&main_timeloop);
 }
+#endif
 
 void wakeup_kick_current(void);
 
