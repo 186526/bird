@@ -259,11 +259,19 @@ fib_expand(struct fib *table, uint step)
   fib_ht_alloc(table);
   memset(table->hash_table, 0, table->hash_size * sizeof(*table->hash_table));
 
-  for (uint pos = 0; pos < count; pos++)
+  /* At normal growth there are two nodes per bucket on average. Fetch
+   * both levels before splitting any of the chains in this block. */
+  const uint width = 32;
+  for (uint start = 0; start < count; start += width)
   {
-    if (pos + 16 < count)
-      __builtin_prefetch(old[pos + 16]);
-    fib_split_chain(table, old[pos]);
+    uint end = MIN(start + width, count);
+    for (uint pos = start; pos < end; pos++)
+      __builtin_prefetch(old[pos]);
+    for (uint pos = start; pos < end; pos++)
+      if (old[pos])
+        __builtin_prefetch(old[pos]->next);
+    for (uint pos = start; pos < end; pos++)
+      fib_split_chain(table, old[pos]);
   }
   fib_ht_free(old);
 }

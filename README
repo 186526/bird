@@ -117,7 +117,9 @@ new lower bound from the first occupied bucket and its existing bound.
 The index keeps the same node addresses and suspended readers.
 
 On growth the FIB splits sorted chains only at new bucket boundaries.
-Run obj/nest/rt-fib_test to check reader migration and chain order.
+It reads up to 32 old buckets together and prefetches the first two
+nodes of each chain. Run obj/nest/rt-fib_test to check equal hashes,
+reader migration and the order of split and merged chains.
 
 Large cross-table feeds can combine two bucket rebuilds on insertion.
 The destination must have at least 16384 buckets and more than twice

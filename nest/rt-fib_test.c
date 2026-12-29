@@ -236,7 +236,18 @@ t_fib_equal_hash(void)
     bt_assert(fib_get(&table, &key.n) == oldest);
     bt_assert(table.entries == asn);
   }
+  /* A multi-order split must keep the entire equal-hash run in order. */
+  fib_reserve(&table, 200000);
   bt_assert(fit_get(&table, &cursor) == &oldest->n);
+  struct fib_node *node = fib_get_chain(&table, &key.n);
+  for (uint asn = 100; asn; asn--)
+  {
+    key.roa4.asn = asn;
+    bt_assert(node && net_equal(node->addr, &key.n));
+    if (node)
+      node = node->next;
+  }
+  bt_assert(!node);
   rfree(storage);
   bt_bird_cleanup();
   return 1;
