@@ -68,6 +68,7 @@ struct fib {
   uint node_offset;			/* Offset of fib_node struct inside of user data */
   uint entries;				/* Number of entries */
   uint entries_min, entries_max;	/* Entry count limits (else start rehashing) */
+  uint feed_order;			/* Source table order at the growth threshold */
   fib_init_fn init;			/* Constructor */
   u32 prefix_lengths[8];		/* One bit per possible u8 pxlen */
 };
@@ -95,6 +96,16 @@ static inline struct fib_node * fib_user_to_node(struct fib *f, void *e)
 
 void fib_init(struct fib *f, pool *p, uint addr_type, uint node_size, uint node_offset, uint hash_order, fib_init_fn init);
 void fib_reserve_empty(struct fib *fib, uint networks);
+
+/* The next insertion may merge two growth steps. A filtered update or a
+ * duplicate must not rebuild the table while a reader is walking it. */
+static inline void
+fib_hint_feed(struct fib *target, const struct fib *source)
+{
+  if (target->entries > target->entries_max)
+    target->feed_order = source->hash_order;
+}
+
 void *fib_find(struct fib *, const net_addr *);	/* Find or return NULL if doesn't exist */
 void *fib_get_chain(struct fib *f, const net_addr *a); /* Find first node in linked list from hash table */
 void *fib_get(struct fib *, const net_addr *);	/* Find or create new if nonexistent */

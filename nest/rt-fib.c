@@ -127,6 +127,7 @@ fib_tag(const struct fib *fib, u32 hash)
 static void
 fib_ht_alloc(struct fib *f)
 {
+  f->feed_order = 0;
   f->hash_size = 1 << f->hash_order;
   f->hash_shift = 32 - f->hash_order;
   if (f->hash_order >= HASH_HI_MAX)
@@ -229,6 +230,24 @@ fib_rehash(struct fib *f, int step)
       t = ++n;
     }
   fib_ht_free(m);
+}
+
+static void
+fib_grow(struct fib *table)
+{
+  uint order = table->hash_order;
+  uint step = order < 12 ? 1 : HASH_HI_STEP;
+  if ((order >= 14) && (order + 2 * HASH_HI_STEP <= table->feed_order))
+  {
+    /* Only the destination's own growth triggers a rebuild. Never reserve
+     * the full source size for a VRF that may import a small subset. */
+    fib_rehash(table, 2 * HASH_HI_STEP);
+    /* Occupancy starts at 1/8. Avoid shrinking on the first withdrawal. */
+    table->entries_min = table->entries / 2;
+    return;
+  }
+
+  fib_rehash(table, MIN(step, HASH_HI_MAX - order));
 }
 
 /* Skip intermediate table copies for a known initial load. Follow normal
@@ -398,10 +417,7 @@ fib_get(struct fib *f, const net_addr *a)
     f->init(f, b);
 
   if (f->entries++ > f->entries_max)
-  {
-    uint step = f->hash_order < 12 ? 1 : HASH_HI_STEP;
-    fib_rehash(f, MIN(step, HASH_HI_MAX - f->hash_order));
-  }
+    fib_grow(f);
 
   return b;
 }

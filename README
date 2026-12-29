@@ -112,6 +112,15 @@ Without a trie, IP and VPN longest-prefix searches skip lengths never
 inserted since the table was empty. Run obj/nest/rt-fib_test to check
 fallback through filtered routes and withdrawals.
 
+Large cross-table feeds can combine two bucket rebuilds on insertion.
+The destination must have at least 16384 buckets and more than twice
+as many entries as buckets. The source must have at least 16 times as
+many buckets as the destination. The capacity hint belongs to the table
+and can survive a duplicate or rejected update until the next rebuild.
+A suspended iterator stays on its node. The larger index may use four
+times as many buckets as a normal growth step until more prefixes arrive
+or the destination shrinks.
+
 Babel checks the next prefix in each neighbour's existing route list
 before searching the table. Run python3 -B test/babel_expiry.py in an
 isolated network namespace to check reordering, retraction and expiry.

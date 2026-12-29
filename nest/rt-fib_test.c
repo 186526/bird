@@ -407,6 +407,51 @@ t_fib_reserve(void)
   return 1;
 }
 
+static int
+t_fib_feed(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  pool *storage = rp_new(&root_pool, "feed FIB");
+  struct fib table, source;
+  fib_init(&table, storage, NET_VPN6, sizeof(struct test_node), OFFSETOF(struct test_node, n), 14, NULL);
+  fib_init(&source, storage, NET_IP6, sizeof(struct test_node), OFFSETOF(struct test_node, n), 16, NULL);
+  net_addr_union key = {};
+  uint limit = table.entries_max;
+  for (uint id = 0; id <= limit; id++)
+  {
+    fill_vpn_key(&key.n, NET_VPN6, id);
+    fib_get(&table, &key.n);
+  }
+  fib_hint_feed(&table, &source);
+  bt_assert(table.hash_order == 14 && table.feed_order == 16);
+  fib_reserve_empty(&source, 800000);
+  struct fib_iterator cursor;
+  fit_init(&cursor, &table);
+  struct fib_node *first = cursor.node;
+  fib_hint_feed(&table, &source);
+  fib_get(&table, &key.n);
+  bt_assert(table.hash_order == 14 && table.entries == limit + 1);
+  limit++;
+  fill_vpn_key(&key.n, NET_VPN6, limit);
+  fib_get(&table, &key.n);
+  bt_assert(table.hash_order == 18 && !table.feed_order);
+  bt_assert(fit_get(&table, &cursor) == first);
+  for (uint id = 0; id <= limit; id++)
+  {
+    fill_vpn_key(&key.n, NET_VPN6, id);
+    struct test_node *route = fib_find(&table, &key.n);
+    bt_assert(route);
+    fib_delete(&table, route);
+    if (!id)
+      bt_assert(table.hash_order == 18);
+  }
+  bt_assert(!table.entries && table.hash_order == 10);
+  rfree(storage);
+  bt_bird_cleanup();
+  return 1;
+}
+
 static int UNUSED
 t_bench_fib_datasets(void)
 {
@@ -430,6 +475,7 @@ main(int argc, char *argv[])
   bt_init(argc, argv);
   bt_test_suite(t_sparse_lengths, "Sparse IP and VPN prefix lengths");
   bt_test_suite(t_fib_reserve, "Reserve only empty tables");
+  bt_test_suite(t_fib_feed, "Bound feed growth and retain suspended readers");
 
   bt_test_suite(t_match_random_net, "Testing random prefix matching");
   bt_test_suite(t_fib_walk, "Testing FIB_WALK() on random FIB");
