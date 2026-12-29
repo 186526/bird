@@ -83,6 +83,7 @@ pipe_rt_notify(struct proto *P, struct channel *src_ch, net *n, rte *new, rte *o
         a->hostentry = NULL;
       }
       e = rte_get_temp(a, src);
+      fib_hint_feed(&dst->table->fib, &src_ch->table->fib);
     }
   else
     {
