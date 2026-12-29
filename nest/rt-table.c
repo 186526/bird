@@ -922,7 +922,7 @@ struct basic_update {
   uint verdict;
 };
 
-static void
+static inline __attribute__((always_inline)) void
 rt_notify_basic(struct channel *c, net *net, struct basic_update update)
 {
   rte *new = update.new, *old = update.old;
@@ -1211,13 +1211,15 @@ rte_announce(rtable *tab, uint type, net *net, rte *new, rte *old,
     if (type && (type != c->ra_mode))
       continue;
 
+    if (c->ra_mode == RA_OPTIMAL)
+    {
+      if (new_best != old_best)
+        rt_notify_basic(c, net, (struct basic_update) { new_best, old_best });
+      continue;
+    }
+
     switch (c->ra_mode)
     {
-    case RA_OPTIMAL:
-      if (new_best != old_best)
-	rt_notify_basic(c, net, (struct basic_update) { new_best, old_best });
-      break;
-
     case RA_ANY:
       if (new != old)
 	rt_notify_basic(c, net, (struct basic_update) { new, old });
