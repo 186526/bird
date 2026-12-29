@@ -83,8 +83,11 @@ in an isolated network namespace with the sibling BIRD2-Rust checkout.
 
 RT_FEED_PREFETCH=0 disables shared table-walk lookahead. With
 RT_PREFETCH_ROUTES_ONLY the walker skips attribute lookahead. The default
-walk prefetches routes and attributes. Pipe can keep a reference to cached
-attributes of simple nonrecursive routes. EVPN can reuse local MAC attributes
+walk prefetches routes and attributes. When the best route's channel is
+flushing, the prune walk targets the next candidate's attributes if present.
+Run python3 -B test/prune_backup.py to check promotion across prune events.
+Pipe can keep a reference to cached attributes of simple nonrecursive routes.
+EVPN can reuse local MAC attributes
 within the default VNI. Check these paths with python3 -B test/pipe_refs.py
 and python3 -B test/evpn_mac.py --rust ../BIRD2-Rust ./bird.
 

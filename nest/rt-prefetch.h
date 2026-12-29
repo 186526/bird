@@ -3,6 +3,7 @@
 #define BIRD_RT_PREFETCH_H
 
 #include "nest/route.h"
+#include "nest/protocol.h"
 
 #ifndef RT_FEED_PREFETCH
 #define RT_FEED_PREFETCH 8
@@ -10,7 +11,7 @@
 
 /* Only prefetch during this call. Notifications can change the table. */
 static inline uint
-rt_feed_prefetch(struct fib *fib, net *first, uint start)
+rt_walk_prefetch(struct fib *fib, net *first, uint start, int pruning UNUSED)
 {
 #if RT_FEED_PREFETCH == 0
   (void) fib;
@@ -37,6 +38,19 @@ rt_feed_prefetch(struct fib *fib, net *first, uint start)
   }
 
 #ifndef RT_PREFETCH_ROUTES_ONLY
+  /* During a flush the next candidate is likely to be exported. Do not
+   * retain either route across the notification that removes the winner. */
+  if (pruning)
+    for (uint pos = 0; pos < count; pos++)
+    {
+      rte *best = routes[pos];
+      if (best && best->next && best->sender->flush_active)
+      {
+        routes[pos] = best->next;
+        __builtin_prefetch(routes[pos]);
+      }
+    }
+
   for (uint pos = 0; pos < count; pos++)
     if (routes[pos])
       __builtin_prefetch(routes[pos]->attrs);
@@ -48,6 +62,12 @@ rt_feed_prefetch(struct fib *fib, net *first, uint start)
 #endif
   return count;
 #endif
+}
+
+static inline uint
+rt_feed_prefetch(struct fib *fib, net *first, uint start)
+{
+  return rt_walk_prefetch(fib, first, start, 0);
 }
 
 #endif

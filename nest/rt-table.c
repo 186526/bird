@@ -2465,7 +2465,7 @@ again:
       rte *e;
 
       if (!warm && (tab->fib.entries >= 4096))
-        warm = rt_feed_prefetch(&tab->fib, n, hpos_);
+        warm = rt_walk_prefetch(&tab->fib, n, hpos_, 1);
       if (warm)
         warm--;
 
