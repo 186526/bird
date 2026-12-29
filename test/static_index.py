@@ -38,6 +38,26 @@ def exercise(home):
         stop(process)
 
 
+def shared_table(home):
+    source = home / "bird.conf"
+    routes = "".join(f"route 10.{index // 256}.{index % 256}.0/24 blackhole;\n"
+                     for index in range(5000))
+    source.write_text(configuration([17]) + "protocol static bulk { disabled; ipv4;\n" + routes + "}\n")
+    process, query = start(Path.cwd(), home, home / "cache", source)
+    try:
+        wait_ready(process, home / "ctl")
+        query("enable bulk")
+        expect(query, "show route table master4 where bgp_med = 17 count",
+               r"\b1 of 5002 routes for 5000 networks")
+        query("disable bulk")
+        expect(query, "show route table master4 where bgp_med = 17 count",
+               r"\b1 of 2 routes for 2 networks")
+    finally:
+        stop(process)
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as tmp:
         exercise(Path(tmp))
+    with TemporaryDirectory() as tmp:
+        shared_table(Path(tmp))

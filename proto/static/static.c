@@ -610,8 +610,9 @@ static_start(struct proto *P)
   if (P->main_channel->in_filter == FILTER_ACCEPT)
   {
     struct fib *table = &P->main_channel->table->fib;
-    /* A bridge can already have a multicast destination from EVPN. */
-    if (table->addr_type == NET_ETH)
+    /* A shared table may already contain connected or learned routes.
+     * Reserve only the source's distinct prefixes as they may overlap. */
+    if (table->addr_type == NET_ETH || rt_is_ip(P->main_channel->table))
       fib_reserve(table, cf->networks);
     else
       fib_reserve_empty(table, cf->networks);

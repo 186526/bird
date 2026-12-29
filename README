@@ -207,9 +207,10 @@ destination selects the full duplicate index for the entire list.
 Run python3 -B test/static_index.py to check reconfiguration between
 sorted and interleaved duplicates.
 
-Static Ethernet imports with unconditional acceptance reserve space for
-the configured networks even when the bridge has multicast entries.
-The reservation keeps the existing entries and their readers.
+Unfiltered static IP and Ethernet imports reserve capacity for the
+source's distinct destinations even on a populated table. Overlapping
+prefixes retain their existing nodes and readers. Run python3 -B
+test/static_index.py to exercise an overlapping IPv4 import and withdrawal.
 
 OSPF keeps an external route hint per advertisement position. A full
 prefix comparison guards each hit. Route deletion invalidates all hints.
