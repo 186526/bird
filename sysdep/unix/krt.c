@@ -55,6 +55,7 @@
 #include "nest/iface.h"
 #include "nest/route.h"
 #include "nest/protocol.h"
+#include "nest/rt-prefetch.h"
 #include "filter/filter.h"
 #include "conf/conf.h"
 #include "lib/string.h"
@@ -375,6 +376,8 @@ krt_learn_scan(struct krt_proto *p, rte *e)
   else
     krt_trace_in(p, e, "[alien] created");
 
+  /* The backend may only supply a temporary prefix during parsing. */
+  e->net = n;
   e->next = n->routes;
   n->routes = e;
   e->pflags |= KRT_REF_SEEN;
@@ -391,6 +394,7 @@ krt_learn_prune(struct krt_proto *p)
 {
   struct fib *fib = &p->krt_table->fib;
   struct fib_iterator fit;
+  uint warm = 0;
 
   KRT_TRACE(p, D_EVENTS, "Pruning inherited routes");
 
@@ -399,6 +403,11 @@ again:
   FIB_ITERATE_START(fib, &fit, net, n)
     {
       rte *e, **ee, *best, **pbest, *old_best;
+
+      if (!warm && (fib->entries >= 4096))
+	warm = rt_feed_prefetch(fib, n, hpos_);
+      if (warm)
+	warm--;
 
       /*
        * Note that old_best may be NULL even if there was an old best route in
@@ -495,6 +504,7 @@ krt_learn_async(struct krt_proto *p, rte *e, int new)
       else
 	krt_trace_in(p, e, "[alien async] created");
 
+      e->net = n;
       e->next = n->routes;
       n->routes = e;
     }

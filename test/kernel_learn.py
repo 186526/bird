@@ -46,7 +46,14 @@ def check_learning(node):
     node.ip("link", "set", "eth0", "up")
     node.ip("route", "add", PREFIX, "via", "10.0.0.2", "metric", "10", "proto", "static")
     node.ip("route", "add", PREFIX, "via", "10.0.0.3", "metric", "20", "proto", "static", "mtu", "1400")
-    node.start("new", CONFIG)
+    # A rejected prefix must remain in the inherited table. Reloading after a
+    # soft change reuses the learned route, long after the dump has returned.
+    node.start("new", CONFIG.replace("import all", "import none"))
+    rescan(node)
+    if PREFIX in node.routes():
+        raise RuntimeError("learned route bypassed the import filter")
+    node.reconfigure(CONFIG, "configure soft")
+    rescan(node)
     expect_route(node, "10.0.0.2", "krt_metric = 10")
     rescan(node)
     expect_route(node, "10.0.0.2", "krt_metric = 10")

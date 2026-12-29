@@ -2063,8 +2063,6 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
 		      net6_prefix(&src), net6_pxlen(&src));
   }
 
-  net *net = net_get(p->p.main_channel->table, n);
-
   rta *ra = lp_allocz(s->pool, RTA_MAX_SIZE);
   ra->source = RTS_INHERIT;
   ra->scope = SCOPE_UNIVERSE;
@@ -2114,7 +2112,7 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
       ra->nh.iface = if_find_by_index(oif);
       if (!ra->nh.iface)
 	{
-	  log(L_ERR "KRT: Received route %N with unknown ifindex %u", net->n.addr, oif);
+	  log(L_ERR "KRT: Received route %N with unknown ifindex %u", n, oif);
 	  return;
 	}
 
@@ -2144,7 +2142,7 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
 			   (ra->nh.flags & RNF_ONLINK) ? NEF_ONLINK : 0);
 	  if (!nbr || (nbr->scope == SCOPE_HOST))
 	    {
-	      log(L_ERR "KRT: Received route %N with strange next-hop %I", net->n.addr,
+	      log(L_ERR "KRT: Received route %N with strange next-hop %I", n,
                   ra->nh.gw);
 	      return;
 	    }
@@ -2246,11 +2244,11 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
       u32 metrics[KRT_METRICS_MAX];
       const char *cc_algo = NULL;
       ea_list *ea = lp_alloc(s->pool, sizeof(ea_list) + KRT_METRICS_MAX * sizeof(eattr));
-      int t, n = 0;
+      int t, count = 0;
 
       if (nl_parse_metrics(a[RTA_METRICS], metrics, &cc_algo, ARRAY_SIZE(metrics)) < 0)
         {
-	  log(L_ERR "KRT: Received route %N with strange RTA_METRICS attribute", net->n.addr);
+	  log(L_ERR "KRT: Received route %N with strange RTA_METRICS attribute", n);
 	  return;
 	}
 
@@ -2258,7 +2256,7 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
 	if (metrics[0] & (1 << t))
 	  if ((t == RTAX_LOCK) || (t == RTAX_FEATURES))
 	    {
-	      ea->attrs[n++] = (eattr) {
+	      ea->attrs[count++] = (eattr) {
 		.id = EA_KRT_METRICS + t,
 		.type = EAF_TYPE_BITFIELD,
 		.u.data = metrics[t],
@@ -2269,7 +2267,7 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
 	      struct adata *ad = lp_alloc_adata(s->pool, strlen(cc_algo) + 1);
 	      memcpy(ad->data, cc_algo, ad->length);
 
-	      ea->attrs[n++] = (eattr) {
+	      ea->attrs[count++] = (eattr) {
 		.id = EA_KRT_CONGCTL,
 		.type = EAF_TYPE_STRING,
 		.u.ptr = ad,
@@ -2277,24 +2275,35 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
 	    }
 	  else
 	    {
-	      ea->attrs[n++] = (eattr) {
+	      ea->attrs[count++] = (eattr) {
 		.id = EA_KRT_METRICS + t,
 		.type = EAF_TYPE_INT,
 		.u.data = metrics[t],
 	      };
 	    }
 
-      if (n > 0)
+      if (count > 0)
         {
 	  ea->next = ra->eattrs;
 	  ea->flags = EALF_SORTED;
-	  ea->count = n;
+	  ea->count = count;
 	  ra->eattrs = ea;
 	}
     }
 
   rte *e = rte_get_temp(ra, p->p.main_source);
-  e->net = net;
+#ifdef KRT_ALLOW_LEARN
+  /* Learned entries are attached to the inherited table before retention.
+   * Only rte_update() needs a main-table node, after import filtering. */
+  if ((krt_src == KRT_SRC_ALIEN) || (krt_src == KRT_SRC_KERNEL))
+  {
+    e->net = alloca(sizeof(net) + n->length);
+    *e->net = (net) {};
+    net_copy(e->net->n.addr, n);
+  }
+  else
+#endif
+    e->net = net_get(p->p.main_channel->table, n);
 
   if (s->scan)
     krt_got_route(p, e, krt_src);
