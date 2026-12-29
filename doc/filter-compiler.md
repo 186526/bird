@@ -91,7 +91,11 @@ the interpreter path. Integer guards share a result slot. A logging guard
 can resume at the last empty-stack checkpoint on the taken path.
 
 Conditional and top-level BGP path, community and integer edits use ordered
-host calls. A large community can contain a value selected by integer case
+host calls. The path edit `bgp_path.prepend(bgp_path.first)` reads the
+current path, including earlier edits. A missing first ASN yields zero.
+The lowering requires both reads and the target to denote the same path.
+Use `python3 -B test/protocol_edits.py` to check the interpreter boundary.
+A large community can contain a value selected by integer case
 arms from the current configuration. Repeated wildcard intervals in pair
 sets keep the original case targets. The host accepts
 `bgp_path.first` plus or minus a constant, including

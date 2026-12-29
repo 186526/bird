@@ -42,6 +42,17 @@ parse_list(const struct f_line_item *items, uint available, struct fc_edit *edit
   if (available < 5 || !reads_current(items) || items[2].fi_code != FI_CONSTANT)
     return 0;
   enum f_type type = items[1].i_FI_EA_GET.da.f_type;
+  if (type == T_PATH && available >= 7 && reads_current(items + 2) &&
+      items[3].i_FI_EA_GET.da.f_type == T_PATH &&
+      items[3].i_FI_EA_GET.da.ea_code == items[1].i_FI_EA_GET.da.ea_code &&
+      items[4].fi_code == FI_METHOD__T_PATH__first &&
+      items[5].fi_code == FI_PATH_PREPEND && items[6].fi_code == FI_EA_SET)
+  {
+    /* No literal operand. Both reads refer to the same current path. */
+    edit->operation = FI_PATH_PREPEND;
+    edit->target = items + 6;
+    return 1;
+  }
   if (items[4].fi_code != FI_EA_SET)
     return type == T_LCLIST && available >= 10 && parse_last_asn(items, edit);
 
@@ -298,7 +309,14 @@ fc_apply_edit(struct f_eval_ctx *ctx, const struct fc_edit *edit)
   const adata *original = read_data(ctx, edit->target->i_FI_EA_SET.da.ea_code);
   const adata *result;
   if (edit->operation == FI_PATH_PREPEND)
-    result = as_path_prepend(fc_edit_pool(ctx), original, edit->operand->val.i);
+  {
+    u32 asn = 0;
+    if (edit->operand)
+      asn = edit->operand->val.i;
+    else
+      as_path_get_first(original, &asn);
+    result = as_path_prepend(fc_edit_pool(ctx), original, asn);
+  }
 #ifdef CONFIG_FAST_HELPERS
   else if (edit->operation == FI_CLIST_ADD_PAIR || edit->operation == FI_ECLIST_ADD_EC ||
            edit->operation == FI_LCLIST_ADD_LC)

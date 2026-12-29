@@ -12,9 +12,19 @@ router id 192.0.2.1;
 protocol device {}
 protocol static routes_in {
   ipv4;
-  route 10.0.0.0/24 blackhole;
-  route 10.0.1.0/24 blackhole { bgp_path.prepend(65030); };
-  route 10.0.2.0/25 blackhole;
+  route 10.0.0.0/24 blackhole { bgp_community.add((65101,65002)); };
+  route 10.0.1.0/24 blackhole {
+    bgp_path.prepend(65030);
+    bgp_community.add((65101,65002));
+    bgp_community.add((65200,42));
+  };
+  route 10.0.2.0/25 blackhole { bgp_community.add((0,65100)); };
+}
+filter peer_export {
+  if (0,65002) ~ bgp_community || (0,65100) ~ bgp_community then reject;
+  if (65101,65002) ~ bgp_community then bgp_path.prepend(bgp_path.first);
+  bgp_community.delete([(0,*), (65101,*)]);
+  accept;
 }
 filter inbound {
   if net.len > 24 then reject;
@@ -56,14 +66,18 @@ def run(root, tmp, mode):
         original = command("show route all")
         inbound = snapshot(command, "inbound")
         updated = snapshot(command, "updated_path")
+        exported = snapshot(command, "peer_export")
+        check("65030 65030" in str(exported) and "10.0.0.0" in str(exported), exported)
+        check("10.0.2.0" not in str(exported) and "65101" not in str(exported), exported)
+        check("65200" in str(exported), exported)
         check("fallbacks 0," in command("show memory"), "unexpected fallback")
         partial = snapshot(command, "partial_edit")
         memory = command("show memory")
         if mode == "sync":
-            check("loaded 3," in memory and "Filter calls: 9," in memory, memory)
+            check("loaded 4," in memory and "Filter calls: 12," in memory, memory)
             check("fallbacks 3," in memory, memory)
         else:
-            check("interpreted 3" in memory, memory)
+            check("interpreted 4" in memory, memory)
         check("64501 64501" not in str(partial), partial)
         check(str(partial).count("64508") == 3, partial)
         check(str(updated).count("64499") == 3, updated)
@@ -71,7 +85,7 @@ def run(root, tmp, mode):
         check("10.0.2.0" not in str(inbound) and "65101" in str(inbound), inbound)
         check(re.findall("BGP.*", original) == re.findall("BGP.*", command("show route all")),
               "filter mutated source table")
-        return inbound, partial, updated
+        return inbound, partial, updated, exported
     finally:
         stop(proc)
 
