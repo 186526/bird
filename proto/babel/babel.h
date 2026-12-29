@@ -183,6 +183,7 @@ struct babel_proto {
   timer *timer;
   struct fib ip4_rtable;
   struct fib ip6_rtable;
+  btime next_route_check;               /* Lower bound for table maintenance, both families */
 
   struct channel *ip4_channel;
   struct channel *ip6_channel;

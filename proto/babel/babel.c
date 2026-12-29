@@ -121,6 +121,7 @@ babel_get_source(struct babel_proto *p, struct babel_entry *e, u64 router_id,
   s = sl_allocz(p->source_slab);
   s->router_id = router_id;
   s->expires = current_time() + BABEL_GARBAGE_INTERVAL;
+  p->next_route_check = MIN(p->next_route_check, s->expires);
   s->seqno = initial_seqno;
   s->metric = BABEL_INFINITY;
   add_tail(&e->sources, NODE s);
@@ -129,7 +130,7 @@ babel_get_source(struct babel_proto *p, struct babel_entry *e, u64 router_id,
 }
 
 static void
-babel_expire_sources(struct babel_proto *p UNUSED, struct babel_entry *e)
+babel_expire_sources(struct babel_proto *p, struct babel_entry *e)
 {
   struct babel_source *n, *nx;
   btime now_ = current_time();
@@ -141,6 +142,8 @@ babel_expire_sources(struct babel_proto *p UNUSED, struct babel_entry *e)
       rem_node(NODE n);
       sl_free(n);
     }
+    else if (n->expires)
+      p->next_route_check = MIN(p->next_route_check, n->expires);
   }
 }
 
@@ -210,6 +213,7 @@ babel_expire_route(struct babel_proto *p, struct babel_route *r)
   {
     r->metric = r->advert_metric = BABEL_INFINITY;
     r->expires = current_time() + cf->hold_time;
+    p->next_route_check = MIN(p->next_route_check, r->expires);
   }
   else
   {
@@ -226,11 +230,35 @@ babel_refresh_route(struct babel_proto *p, struct babel_route *r)
   r->refresh_time = 0;
 }
 
+static int
+babel_check_routes(struct babel_proto *proto, struct babel_entry *entry, btime when)
+{
+  struct babel_route *route, *next;
+  int changed = 0;
+
+  WALK_LIST_DELSAFE(route, next, entry->routes)
+  {
+    if (route->refresh_time && route->refresh_time <= when)
+      babel_refresh_route(proto, route);
+
+    if (route->refresh_time)
+      proto->next_route_check = MIN(proto->next_route_check, route->refresh_time);
+
+    if (route->expires && route->expires <= when)
+    {
+      changed |= route == entry->selected;
+      babel_expire_route(proto, route);
+    }
+    else if (route->expires)
+      proto->next_route_check = MIN(proto->next_route_check, route->expires);
+  }
+  return changed;
+}
+
 static void
 babel_expire_routes_(struct babel_proto *p, struct fib *rtable)
 {
   struct babel_config *cf = (void *) p->p.cf;
-  struct babel_route *r, *rx;
   struct fib_iterator fit;
   btime now_ = current_time();
 
@@ -239,21 +267,7 @@ babel_expire_routes_(struct babel_proto *p, struct fib *rtable)
 loop:
   FIB_ITERATE_START(rtable, &fit, struct babel_entry, e)
   {
-    int changed = 0;
-
-    WALK_LIST_DELSAFE(r, rx, e->routes)
-    {
-      if (r->refresh_time && r->refresh_time <= now_)
-	babel_refresh_route(p, r);
-
-      if (r->expires && r->expires <= now_)
-      {
-	changed = changed || (r == e->selected);
-	babel_expire_route(p, r);
-      }
-    }
-
-    if (changed)
+    if (babel_check_routes(p, e, now_))
     {
       /*
        * We have to restart the iteration because there may be a cascade of
@@ -266,8 +280,14 @@ loop:
     }
 
     /* Clean up stale entries */
-    if ((e->valid == BABEL_ENTRY_STALE) && ((e->updated + cf->hold_time) <= now_))
-      e->valid = BABEL_ENTRY_DUMMY;
+    if (e->valid == BABEL_ENTRY_STALE)
+    {
+      btime deadline = e->updated + cf->hold_time;
+      if (deadline <= now_)
+        e->valid = BABEL_ENTRY_DUMMY;
+      else
+        p->next_route_check = MIN(p->next_route_check, deadline);
+    }
 
     /* Clean up unreachable route */
     if (e->unreachable && (!e->valid || (e->router_id == p->router_id)))
@@ -294,6 +314,12 @@ loop:
 static void
 babel_expire_routes(struct babel_proto *p)
 {
+  /* Rebuild the lower bound across both families. Replaced or removed
+   * routes can leave an early deadline, but never delay a check. */
+  if (p->next_route_check > current_time())
+    return;
+
+  p->next_route_check = TIME_INFINITY;
   babel_expire_routes_(p, &p->ip4_rtable);
   babel_expire_routes_(p, &p->ip6_rtable);
 }
@@ -363,6 +389,7 @@ found:
   }
 
   add_tail(&e->requests, NODE sr);
+  p->next_route_check = MIN(p->next_route_check, sr->expires);
   babel_send_seqno_request(p, e, sr, target);
 }
 
@@ -429,6 +456,8 @@ babel_expire_requests(struct babel_proto *p, struct babel_entry *e)
 	continue;
       }
     }
+    if (sr->expires)
+      p->next_route_check = MIN(p->next_route_check, sr->expires);
   }
 }
 
@@ -476,6 +505,8 @@ babel_flush_neighbor(struct babel_proto *p, struct babel_neighbor *nbr)
 
   TRACE(D_EVENTS, "Removing neighbor %I on %s", nbr->addr, nbr->ifa->iface->name);
 
+  /* The last route may disappear without leaving an expiry timer. */
+  p->next_route_check = 0;
   WALK_LIST_FIRST(n, nbr->routes)
   {
     r = SKIP_BACK(struct babel_route, neigh_route, n);
@@ -746,6 +777,7 @@ babel_announce_rte(struct babel_proto *p, struct babel_entry *e)
     rte *rte = rte_get_temp(a, p->p.main_source);
 
     e->unreachable = 1;
+    p->next_route_check = 0;
     rte_update2(c, e->n.addr, rte, p->p.main_source);
   }
   else
@@ -1422,6 +1454,7 @@ babel_handle_update(union babel_msg *m, struct babel_iface *ifa)
 
   r->expires = current_time() + BABEL_ROUTE_EXPIRY_FACTOR(msg->interval);
   r->refresh_time = current_time() + BABEL_ROUTE_REFRESH_FACTOR(msg->interval);
+  p->next_route_check = MIN(p->next_route_check, r->refresh_time);
 
   /* No further processing if there is no change */
   if ((r->feasible == feasible) && (r->seqno == msg->seqno) &&
@@ -2484,6 +2517,8 @@ babel_rt_notify(struct proto *P, struct channel *c UNUSED, struct network *net,
     e->seqno = rt_seqno;
     e->metric = rt_metric;
     e->router_id = rt_router_id;
+    if (e->unreachable)
+      p->next_route_check = 0;
   }
   else
   {
@@ -2494,6 +2529,7 @@ babel_rt_notify(struct proto *P, struct channel *c UNUSED, struct network *net,
       return;
 
     e->valid = BABEL_ENTRY_STALE;
+    p->next_route_check = 0;
     e->metric = BABEL_INFINITY;
 
     babel_trigger_update(p);
@@ -2574,6 +2610,7 @@ babel_start(struct proto *P)
 	   OFFSETOF(struct babel_entry, n), 0, babel_init_entry);
 
   init_list(&p->interfaces);
+  p->next_route_check = TIME_INFINITY;
   p->timer = tm_new_init(P->pool, babel_timer, p, 1 S, 0);
   tm_start(p->timer, 1 S);
   p->update_seqno = 1;
@@ -2638,6 +2675,8 @@ babel_reconfigure(struct proto *P, struct proto_config *CF)
     return 0;
 
   p->p.cf = CF;
+  /* Recompute stale deadlines if the hold time changed. */
+  p->next_route_check = 0;
   babel_reconfigure_ifaces(p, new);
 
   babel_trigger_update(p);
