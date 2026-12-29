@@ -45,6 +45,7 @@
 #include "filter/filter.h"
 #include "lib/string.h"
 #include "lib/alloca.h"
+#include "lib/hash.h"
 
 #include "static.h"
 
@@ -498,7 +499,7 @@ static_rte_mergable(rte *pri, rte *sec)
   return a == b;
 }
 
-static void static_index_routes(struct static_config *cf);
+static void static_index_routes(struct static_config *cf, uint count);
 
 static void
 static_postconfig(struct proto_config *CF)
@@ -524,16 +525,18 @@ static_postconfig(struct proto_config *CF)
     cf->igp_table_ip6 = (cc->table->addr_type == NET_IP6) ?
       cc->table : cf->c.global->def_tables[NET_IP6];
 
+  uint count = 0;
   WALK_LIST(r, cf->routes)
   {
-    if (r->net && (r->net->type != CF->net_type))
+    count++;
+    if (r->net->type != CF->net_type)
       cf_error("Route %N incompatible with channel type", r->net);
 
     if ((r->mpls_label != (uint) -1) && !mc)
       cf_error("Route %N has MPLS label, but MPLS channel not specified", r->net);
   }
 
-  static_index_routes(cf);
+  static_index_routes(cf, count);
 }
 
 static struct proto *
@@ -662,37 +665,30 @@ static inline int srt_compare_qsort(const void *A, const void *B)
 }
 
 static void
-static_index_routes(struct static_config *cf)
+static_index_routes(struct static_config *cf, uint count)
 {
-  struct static_route *rt, **buf;
-  uint num, i, v;
-
-  num = list_length(&cf->routes);
-  buf = xmalloc(num * sizeof(void *));
-
-  /* Initialize with sequential indexes to ensure stable sorting */
-  i = 0;
-  WALK_LIST(rt, cf->routes)
-  {
-    buf[i] = rt;
-    rt->index = i++;
-  }
-
-  qsort(buf, num, sizeof(struct static_route *), srt_compare_qsort);
-
+  /* Each slot names the last occurrence of a destination in configuration
+   * order. Interleaved duplicates therefore retain their source numbers. */
+  size_t slots = (size_t) count + count / 2 + 1;
+  struct static_route **last;
+  if (slots > UINT32_MAX / sizeof(*last))
+    cf_error("Static route index too large");
+  last = xmalloc(slots * sizeof(*last));
+  memset(last, 0, slots * sizeof(*last));
   cf->networks = 0;
-  /* Compute proper indexes - sequential for routes with same network */
-  for (i = 0, v = 0, rt = NULL; i < num; i++, v++)
+  struct static_route *route;
+  WALK_LIST(route, cf->routes)
   {
-    if (rt && !net_equal(buf[i]->net, rt->net))
-      v = 0;
-
-    rt = buf[i];
-    rt->index = v;
-    cf->networks += !v;
+    uint hash = u32_hash(mem_hash(route->net, route->net->length));
+    uint pos = ((u64) hash * slots) >> 32;
+    while (last[pos] && !net_equal(last[pos]->net, route->net))
+      if (++pos == slots)
+        pos = 0;
+    route->index = last[pos] ? last[pos]->index + 1 : 0;
+    cf->networks += !last[pos];
+    last[pos] = route;
   }
-
-  xfree(buf);
+  xfree(last);
 }
 
 static int

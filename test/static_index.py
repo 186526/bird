@@ -1,0 +1,40 @@
+"""Keep independent attributes on interleaved duplicate static routes."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from cache_gc import expect
+from compiler import check, start, stop, wait_ready
+
+
+def configuration(values):
+    config = "router id 192.0.2.1; protocol device {}\n"
+    for family, prefix, other in [(4, "10.0.0.0/24", "10.0.1.0/24"),
+                                  (6, "2001:db8::/64", "2001:db8:1::/64")]:
+        config += f"protocol static paths{family} {{ ipv{family};\n"
+        for value in values:
+            config += f"route {prefix} blackhole {{ bgp_med = {value}; }};\n"
+            config += f"route {other} unreachable;\n"
+        config += "}\n"
+    return config
+
+
+def exercise(home):
+    source = home / "bird.conf"
+    source.write_text(configuration([10, 20, 30]))
+    process, query = start(Path.cwd(), home, home / "cache", source)
+    try:
+        wait_ready(process, home / "ctl")
+        for values in ([10, 20, 30], [30, 40], [50, 10, 40, 20]):
+            source.write_text(configuration(values))
+            check("Reconfigur" in query("configure"), "static reconfiguration failed")
+            for family in (4, 6):
+                for value in values:
+                    expect(query, f"show route table master{family} where bgp_med = {value} count",
+                           rf"\b1 of {2 * len(values)} routes for 2 networks")
+    finally:
+        stop(process)
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as tmp:
+        exercise(Path(tmp))
