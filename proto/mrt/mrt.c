@@ -713,14 +713,16 @@ mrt_dump_path(struct mrt_table_dump_state *dump, rte *route)
   }
 
   rte *result = route;
-  if (f_run(dump->filter, &result, dump->linpool, 0) <= F_ACCEPT)
+  if ((dump->filter == FILTER_ACCEPT) ||
+      (f_run(dump->filter, &result, dump->linpool, 0) <= F_ACCEPT))
   {
     mrt_rib_table_entry(dump, result);
     dump->max--;
   }
   if (result != route)
     rte_free(result);
-  lp_flush(dump->linpool);
+  if (dump->filter != FILTER_ACCEPT)
+    lp_flush(dump->linpool);
 }
 
 static void
