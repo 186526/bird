@@ -87,6 +87,10 @@ Without a trie, IP and VPN longest-prefix searches skip lengths never
 inserted since the table was empty. Run obj/nest/rt-fib_test to check
 fallback through filtered routes and withdrawals.
 
+Babel checks the next prefix in each neighbour's existing route list
+before searching the table. Run python3 -B test/babel_expiry.py in an
+isolated network namespace to check reordering, retraction and expiry.
+
 RT_FEED_PREFETCH=0 disables shared table-walk lookahead. With
 RT_PREFETCH_ROUTES_ONLY the walker skips attribute lookahead. The default
 walk prefetches routes and attributes. When the best route's channel is

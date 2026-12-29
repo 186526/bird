@@ -177,6 +177,25 @@ babel_get_route(struct babel_proto *p, struct babel_entry *e, struct babel_neigh
   return r;
 }
 
+/* Periodic updates often follow the order in which the neighbour first
+ * announced its routes. Only a full prefix match can bypass both lookups. */
+static inline struct babel_route *
+babel_update_route(struct babel_proto *proto, struct babel_neighbor *neighbor, const net_addr *prefix)
+{
+  struct babel_route *previous = neighbor->last_update;
+  node *item = previous ? previous->neigh_route.next : HEAD(neighbor->routes);
+  if (!NODE_VALID(item))
+    item = HEAD(neighbor->routes);
+  if (NODE_VALID(item))
+  {
+    struct babel_route *route = SKIP_BACK(struct babel_route, neigh_route, item);
+    if (net_equal(route->e->n.addr, prefix))
+      return route;
+  }
+
+  return babel_get_route(proto, babel_get_entry(proto, prefix), neighbor);
+}
+
 static inline void
 babel_retract_route(struct babel_proto *p, struct babel_route *r)
 {
@@ -192,6 +211,8 @@ babel_flush_route(struct babel_proto *p UNUSED, struct babel_route *r)
   DBG("Babel: Flush route %N router_id %lR neigh %I\n",
       r->e->n.addr, r->router_id, r->neigh->addr);
 
+  if (r->neigh->last_update == r)
+    r->neigh->last_update = NULL;
   rem_node(NODE r);
   rem_node(&r->neigh_route);
 
@@ -1432,8 +1453,9 @@ babel_handle_update(union babel_msg *m, struct babel_iface *ifa)
   }
 
   /* Regular update */
-  e = babel_get_entry(p, &msg->net);
-  r = babel_get_route(p, e, nbr); /* the route entry indexed by neighbour */
+  r = babel_update_route(p, nbr, &msg->net);
+  nbr->last_update = r;
+  e = r->e;
   s = babel_find_source(e, msg->router_id); /* for feasibility */
   feasible = babel_is_feasible(s, msg->seqno, msg->metric);
   metric = babel_compute_metric(nbr, msg->metric);

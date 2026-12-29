@@ -25,8 +25,17 @@ def check_expiry(node, speaker):
         speaker.keep_alive(seqno)
         sleep(0.1)
 
+    def other_prefixes():
+        learned = node.routes("protocol learned")
+        return sum(f"2002:0:0:{number}::/64" in learned for number in (2, 3))
+
+    speaker.announce([2, 3, 1], 100)
+    node.lab.wait(lambda: other_prefixes() == 2, 3, "Initial Babel prefixes")
+    speaker.announce([2, 3, 1], 90)
+    speaker.announce([3, 2], speaker.fmt.infinity)
     speaker.announce([1], 100)
     node.lab.wait(lambda: PREFIX in node.routes("protocol learned"), 3, "Babel route")
+    node.lab.wait(lambda: other_prefixes() == 0, 3, "Out-of-order Babel retractions")
     packet = bytearray(speaker.fmt.packets([1], 100, speaker.number)[0])
     # Skip packet header, Router-Id TLV and the first six bytes of the Update.
     pack_into("!H", packet, 4 + 12 + 6, 100)

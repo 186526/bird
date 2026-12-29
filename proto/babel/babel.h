@@ -271,6 +271,7 @@ struct babel_neighbor {
   btime init_expiry;
 
   list routes;				/* Routes this neighbour has sent us (struct babel_route) */
+  struct babel_route *last_update;	/* Cleared before removing that route */
 };
 
 struct babel_source {
