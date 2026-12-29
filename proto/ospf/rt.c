@@ -1472,11 +1472,19 @@ ospf_fib_route(struct fib *f, ip_addr a)
 }
 
 
+/* Summary LSAs are consumed before ABR origination. Only the reset walk
+ * marks old calculations stale, even when route callbacks originate LSAs. */
+struct ospf_spf_inputs {
+  struct top_hash_entry **external;
+  uint count;
+  int have_summary;
+  int have_stale;
+};
+
 /* RFC 2328 16.4. calculating external routes */
 static void
-ospf_ext_spf(struct ospf_proto *p)
+ospf_ext_spf(struct ospf_proto *p, const struct ospf_spf_inputs *inputs)
 {
-  struct top_hash_entry *en;
   struct ospf_lsa_ext_local rt;
   ort *nf1, *nf2;
   u32 br_metric;
@@ -1484,19 +1492,18 @@ ospf_ext_spf(struct ospf_proto *p)
 
   OSPF_TRACE(D_EVENTS, "Starting routing table calculation for ext routes");
 
-  WALK_SLIST(en, p->lsal)
+  for (uint pos = 0; pos < inputs->count; pos++)
   {
+    struct top_hash_entry *en = inputs->external[pos];
+    if (pos + 8 < inputs->count)
+    {
+      struct top_hash_entry *ahead = inputs->external[pos + 8];
+      __builtin_prefetch(ahead);
+      __builtin_prefetch(ahead->lsa_body);
+    }
+
     orta nfa = {};
-
-    /* 16.4. (1) */
-    if ((en->lsa_type != LSA_T_EXT) && (en->lsa_type != LSA_T_NSSA))
-      continue;
-
     if (en->lsa.age == LSA_MAXAGE)
-      continue;
-
-    /* 16.4. (2) */
-    if (en->lsa.rt == p->router_id)
       continue;
 
     DBG("%s: Working on LSA. ID: %R, RT: %R, Type: %u\n",
@@ -1637,13 +1644,6 @@ ospf_prefetch_route(struct fib *fib, uint slot)
   }
 }
 
-/* Summary LSAs are consumed before ABR origination. Only the reset walk
- * marks old calculations stale, even when route callbacks originate LSAs. */
-struct ospf_spf_inputs {
-  int have_summary;
-  int have_stale;
-};
-
 static struct ospf_spf_inputs
 ospf_rt_reset(struct ospf_proto *p)
 {
@@ -1661,6 +1661,11 @@ ospf_rt_reset(struct ospf_proto *p)
   }
   FIB_WALK_END;
 
+  /* Only local LSAs can originate during SPF. Remote entries remain live
+   * until the next database update. Keep their original traversal order. */
+  if (p->gr->hash_entries)
+    inputs.external = lp_alloc(p->nhpool, p->gr->hash_entries * sizeof(*inputs.external));
+
   /* Reset SPF data in LSA db */
   WALK_SLIST(en, p->lsal)
   {
@@ -1671,6 +1676,10 @@ ospf_rt_reset(struct ospf_proto *p)
 
     if (en->mode == LSA_M_RTCALC)
       en->mode = LSA_M_RTCALC_STALE;
+
+    if (((en->lsa_type == LSA_T_EXT) || (en->lsa_type == LSA_T_NSSA)) &&
+        (en->lsa.rt != p->router_id))
+      inputs.external[inputs.count++] = en;
 
     inputs.have_stale |= en->mode == LSA_M_RTCALC_STALE;
     inputs.have_summary |= (en->lsa_type == LSA_T_SUM_NET) || (en->lsa_type == LSA_T_SUM_RT);
@@ -1744,7 +1753,7 @@ ospf_rt_spf(struct ospf_proto *p)
     ospf_rt_abr1(p);
 
   /* 16. (5) */
-  ospf_ext_spf(p);
+  ospf_ext_spf(p, &inputs);
 
   if (p->areano > 1)
     ospf_rt_abr2(p);
