@@ -6,6 +6,9 @@
  *	Can be freely distributed and used under the terms of the GNU GPL.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -1549,8 +1552,7 @@ nl_route_sync(struct krt_proto *proto, uint id, int success)
 #ifdef BIRD_NETLINK_BATCH
 STATIC_ASSERT(BIRD_NETLINK_BATCH == 16 || BIRD_NETLINK_BATCH == 32 || BIRD_NETLINK_BATCH == 64);
 
-/* Only the missing-route pass has one add per network and no deletes.
- * Filter temporaries expire between entries, so retain only bytes and IDs.
+/* Filter temporaries expire between entries, so retain only bytes and IDs.
  * A separate socket confines a lost ACK to this walk. */
 struct nl_install_batch {
   int fd;
@@ -1589,51 +1591,74 @@ nl_batch_open(void)
   return batch;
 }
 
+struct nl_ack_state {
+  u64 seen, success;
+  uint remaining;
+  u32 first;
+};
+
 static bool
-nl_batch_collect(struct nl_install_batch *batch, u64 *success)
+nl_batch_ack(struct nl_ack_state *state, const struct mmsghdr *message, uint count)
 {
-  u64 seen = 0;
-  uint remaining = batch->count;
-  u32 first = batch->seq - batch->count + 1;
+  const struct msghdr *header = &message->msg_hdr;
+  const struct sockaddr_nl *sender = header->msg_name;
+  if (header->msg_namelen != sizeof(*sender) || sender->nl_pid ||
+      (header->msg_flags & MSG_TRUNC) || !message->msg_len)
+    return false;
+
+  uint available = message->msg_len;
+  for (struct nlmsghdr *reply = header->msg_iov->iov_base; NLMSG_OK(reply, available);
+       reply = NLMSG_NEXT(reply, available))
+  {
+    uint slot = reply->nlmsg_seq - state->first;
+    if (slot >= count || NLMSG_ALIGN(reply->nlmsg_len) > available ||
+        reply->nlmsg_type != NLMSG_ERROR ||
+        reply->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr)))
+      return false;
+
+    u64 bit = (u64) 1 << slot;
+    if (state->seen & bit)
+      return false;
+    state->seen |= bit;
+    state->remaining--;
+    if (!nl_error(reply, 0))
+      state->success |= bit;
+  }
+  return !available;
+}
+
+static bool
+nl_batch_collect(struct nl_install_batch *batch, struct nl_ack_state *state)
+{
+  /* sendto has consumed the request bytes. Reuse them for capped ACKs. */
+  enum { ACK_SIZE = 4096, WIDTH = sizeof(batch->data) / ACK_SIZE };
+  struct mmsghdr messages[WIDTH] = {};
+  struct iovec buffers[WIDTH];
+  struct sockaddr_nl senders[WIDTH];
+  for (uint pos = 0; pos < WIDTH; pos++)
+  {
+    buffers[pos] = (struct iovec) { (byte *) batch->data + pos * ACK_SIZE, ACK_SIZE };
+    messages[pos].msg_hdr = (struct msghdr) {
+      .msg_name = &senders[pos], .msg_namelen = sizeof(senders[pos]),
+      .msg_iov = &buffers[pos], .msg_iovlen = 1,
+    };
+  }
 
   /* The kernel handles RTM_NEWROUTE before sendto returns. Never block on
    * a dropped response, even when the kernel failed to report ENOBUFS. */
-  for (uint attempt = 0; remaining && (attempt < batch->count); attempt++)
+  while (state->remaining)
   {
-    u32 buffer[1024];
-    struct sockaddr_nl sender;
-    socklen_t len = sizeof(sender);
-    ssize_t size;
+    int received;
     do
-      size = recvfrom(batch->fd, buffer, sizeof(buffer), MSG_DONTWAIT | MSG_TRUNC,
-		      (struct sockaddr *) &sender, &len);
-    while ((size < 0) && (errno == EINTR));
-
-    if ((size <= 0) || ((size_t) size > sizeof(buffer)) || (len != sizeof(sender)) || sender.nl_pid)
+      received = recvmmsg(batch->fd, messages, MIN(state->remaining, WIDTH), MSG_DONTWAIT, NULL);
+    while (received < 0 && errno == EINTR);
+    if (received <= 0)
       return false;
-
-    uint available = size;
-    for (struct nlmsghdr *reply = (void *) buffer; NLMSG_OK(reply, available);
-	 reply = NLMSG_NEXT(reply, available))
-    {
-      uint slot = reply->nlmsg_seq - first;
-      if ((slot >= batch->count) || (NLMSG_ALIGN(reply->nlmsg_len) > available) ||
-	  (reply->nlmsg_type != NLMSG_ERROR) ||
-	  (reply->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))))
-	return false;
-
-      u64 bit = (u64) 1 << slot;
-      if (seen & bit)
-	return false;
-      seen |= bit;
-      remaining--;
-      if (!nl_error(reply, 0))
-	*success |= bit;
-    }
-    if (available)
-      return false;
+    for (int pos = 0; pos < received; pos++)
+      if (!nl_batch_ack(state, &messages[pos], batch->count))
+        return false;
   }
-  return !remaining;
+  return true;
 }
 
 static void
@@ -1643,9 +1668,9 @@ nl_batch_flush(struct krt_proto *proto, struct nl_install_batch *batch)
     return;
 
   struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
-  u64 success = 0;
+  struct nl_ack_state state = { .remaining = batch->count, .first = batch->seq - batch->count + 1 };
   ssize_t sent = sendto(batch->fd, batch->data, batch->used, 0, (struct sockaddr *) &kernel, sizeof(kernel));
-  if ((sent != batch->used) || !nl_batch_collect(batch, &success))
+  if ((sent != batch->used) || !nl_batch_collect(batch, &state))
   {
     /* Do not replay uncertain adds. The next scan reconciles them, using
      * single requests to avoid repeatedly scheduling a failed batch. */
@@ -1653,7 +1678,7 @@ nl_batch_flush(struct krt_proto *proto, struct nl_install_batch *batch)
     nl_batch_disabled = true;
   }
   for (uint index = 0; index < batch->count; index++)
-    nl_route_sync(proto, batch->ids[index], (success >> index) & 1);
+    nl_route_sync(proto, batch->ids[index], (state.success >> index) & 1);
   batch->used = batch->count = 0;
 }
 
