@@ -128,6 +128,11 @@ heads at a time. It checks full keys in descending prefix length order
 and skips filtered or damped routes. Run obj/nest/rt-fib_test to cover
 all lengths from /32 through /0, including withdrawn candidates.
 
+Linux discards standalone RTPROT_BIRD route notifications on the event
+socket. Other origins, compound messages, scans and acknowledgements
+still reach userspace. If filter installation fails the parser handles
+echoes. Check with cc -I. test/netlink_filter.c -o /tmp/nl-test && /tmp/nl-test.
+
 On shrink the FIB joins adjacent hash chains in order. It derives the
 new lower bound from the first occupied bucket and its existing bound.
 The index keeps the same node addresses and suspended readers.

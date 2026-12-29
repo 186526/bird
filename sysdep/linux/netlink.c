@@ -33,6 +33,7 @@
 #include "proto/bridge/bridge.h"
 
 #include CONFIG_INCLUDE_NLSYS_H
+#include "sysdep/linux/netlink-filter.h"
 
 #define krt_ipv4(p) ((p)->af == AF_INET)
 
@@ -2932,6 +2933,9 @@ nl_open_async(void)
       log(L_ERR "Unable to open asynchronous rtnetlink socket: %m");
       return;
     }
+
+  if (nl_filter_route_echoes(fd) < 0)
+    log(L_INFO "KRT: Filtering route echoes in userspace: %m");
 
   bzero(&sa, sizeof(sa));
   sa.nl_family = AF_NETLINK;
