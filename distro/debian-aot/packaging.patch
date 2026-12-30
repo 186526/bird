@@ -1,0 +1,59 @@
+--- a/debian/control
++++ b/debian/control
+@@ -4,2 +4,3 @@
+  bison,
++ clang,
+  debhelper-compat (= 13),
+@@ -11,2 +12,4 @@
+  libssh-dev,
++ lld,
++ llvm-dev,
+  m4,
+@@ -18,4 +21,5 @@
+-Maintainer: Marco d'Itri <md@linux.it>
++Maintainer: Bo Xu <i@186526.xyz>
++XSBC-Original-Maintainer: Marco d'Itri <md@linux.it>
+ Standards-Version: 4.7.4.1
+-Vcs-Browser: https://salsa.debian.org/md/bird
+-Vcs-Git: https://salsa.debian.org/md/bird.git -b debian/bird2/unstable
++Vcs-Browser: https://github.com/186526/bird
++Vcs-Git: https://github.com/186526/bird.git -b feat/bird-aot
+@@ -28,2 +32,4 @@
+ Depends:
++ lld,
++ systemd | systemd-standalone-tmpfiles,
+  ${misc:Depends},
+@@ -35,2 +41,2 @@
+-Description: Internet Routing Daemon
++Description: Internet Routing Daemon with LLVM AOT filter compilation
+  BIRD is an Internet routing daemon with full support for all the major
+--- a/debian/rules
++++ b/debian/rules
+@@ -3,2 +3,6 @@
+ export DEB_BUILD_MAINT_OPTIONS = hardening=+all
++export CC = clang
++export DEB_CFLAGS_MAINT_APPEND = -std=gnu23 -O3 -gdwarf-4
++export DEB_CPPFLAGS_MAINT_APPEND = -DRTA_INDEX_SWISS -DBIRD_NETLINK_BATCH=16 -DBIRD_FC_NO_PREFETCH
++export LD_LLD = /usr/bin/ld.lld
+ DPKG_EXPORT_BUILDFLAGS = 1
+@@ -17,1 +21,2 @@
+-	--enable-client --with-protocols=all
++	--libdir=/usr/lib/$(DEB_HOST_MULTIARCH) \
++	--enable-client --with-protocols=all --enable-llvm-aot --enable-libssh
+--- /dev/null
++++ b/debian/not-installed
+@@ -0,0 +1 @@
++usr/lib/*/bird/filters/dummy.so
+--- a/debian/bird2.install
++++ b/debian/bird2.install
+@@ -2,2 +2,4 @@
+ usr/sbin/birdc
+ usr/sbin/birdcl
++usr/lib/*/bird/filters/llvm-aot.so
++usr/lib/*/bird/filters/bird-llvm-compile
+--- a/debian/bird2.bird.service
++++ b/debian/bird2.bird.service
+@@ -27,2 +27,3 @@
+ ProtectSystem=strict
++ReadWritePaths=/var/cache/bird/fc
+ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK

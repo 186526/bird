@@ -1,0 +1,2 @@
+d /var/cache/bird 0755 root root -
+d /var/cache/bird/fc 0700 bird bird -

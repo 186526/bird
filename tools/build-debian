@@ -1,0 +1,59 @@
+#!/bin/bash
+# Build the checked-out commit in a disposable Debian 13 build environment.
+set -euo pipefail
+export LC_ALL=C.UTF-8
+root=$(cd "$(dirname "$0")/.." && pwd)
+output=$(realpath -m "${1:-$root/pkg/debian}")
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+revision=2.20.1-1
+digest=00c52f19875ae09bd3252f7580086ebe0a589d5df5c2e55f19e20c3c3a4b5537
+snapshot=https://snapshot.debian.org/file/2936f6d2c29e3eff83c3fc2b93fb1bd875fdbfb2
+archive=bird2_${revision}.debian.tar.xz
+repository=(git -c "safe.directory=$root" -C "$root")
+commit=$("${repository[@]}" rev-parse HEAD)
+timestamp=$("${repository[@]}" show -s --format=%ct "$commit")
+version="${revision}+aot$(date -u -d "@$timestamp" +%Y%m%d).${GITHUB_RUN_NUMBER:-0}.g${commit:0:12}~deb13"
+
+mkdir "$work/bird2"
+cd "$work/bird2"
+"${repository[@]}" archive "$commit" | tar -xf -
+if [[ $(cat VERSION) != "${revision%-*}" ]]; then
+    echo "Update the pinned Debian source package for this BIRD version" >&2
+    exit 1
+fi
+download() {
+    curl --fail --location --silent --show-error --retry 2 --max-time 60 \
+        --proto '=https' "$1" -o "../$archive"
+}
+# The Debian pool removes superseded revisions. Both sources must match.
+download "https://deb.debian.org/debian/pool/main/b/bird2/$archive" || download "$snapshot"
+echo "$digest  ../$archive" | sha256sum --check -
+tar -xJf "../$archive" --no-same-owner
+patch -p1 --batch --fuzz=0 < distro/debian-aot/packaging.patch
+install -m 0644 distro/debian-aot/bird2.tmpfiles debian/
+cat > ../entry <<CHANGELOG
+bird2 ($version) trixie; urgency=medium
+
+  * Build BIRD with LLVM AOT filters from commit $commit.
+
+ -- $(sed -n 's/^Maintainer: //p' debian/control)  $(date -u -d "@$timestamp" -R)
+
+CHANGELOG
+cat debian/changelog >> ../entry
+mv ../entry debian/changelog
+
+if [[ ${INSTALL_BUILD_DEPS:-0} == 1 ]]; then
+    apt-get build-dep --arch-only --no-install-recommends -y .
+fi
+dpkg-buildpackage -B -us -uc
+arch=$(dpkg --print-architecture)
+mkdir -p "$output"
+for package in bird2 bird2-dbgsym; do
+    cp "../${package}_${version}_${arch}.deb" "$output/"
+done
+cp "../bird2_${version}_${arch}."{buildinfo,changes} "$output/"
+cd "$output"
+sha256sum "bird2_${version}_${arch}."{deb,buildinfo,changes} \
+    "bird2-dbgsym_${version}_${arch}.deb" > "SHA256SUMS-$arch"
