@@ -51,6 +51,15 @@ How to install BIRD
 
 See the file INSTALL for information about installation from source code.
 
+Debian 13 packages for this branch
+=================================
+
+The Debian packages workflow builds bird2 and bird2-dbgsym for amd64 and
+arm64. Download the bird2-trixie artifact for your architecture from
+https://github.com/186526/bird/actions/workflows/debian.yml or use the
+assets of a tagged release. See distro/README.md for verification,
+installation, configuration and local builds.
+
 This branch builds the LLVM filter compiler and the dummy reference plugin.
 Compiled filters can reuse code after a prefix or ASN set replacement
 when their instructions stay the same. Scalar immediates remain specialized.

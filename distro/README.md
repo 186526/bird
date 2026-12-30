@@ -1,5 +1,12 @@
 # Debian 13 packages for BIRD AOT
 
+The [Debian packages workflow](https://github.com/186526/bird/actions/workflows/debian.yml)
+builds the current commit on native amd64 and arm64 runners. Pushes to
+`feat/bird-aot` and manual runs produce `bird2-trixie-amd64` and
+`bird2-trixie-arm64` artifacts. Pushing a version tag such as `v2.20.1-aot.1`
+also creates a GitHub Release after both builds and installation tests pass.
+Only that job has write access. A manual run on a tag does not publish.
+
 ## Install or upgrade
 
 Use `dpkg --print-architecture` to choose the artifact. Extract it in an

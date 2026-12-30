@@ -1,0 +1,95 @@
+name: Debian packages
+
+on:
+  push:
+    branches: [feat/bird-aot]
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Debian 13 / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the Debian packages
+        run: |
+          mkdir -p packages logs
+          docker run --rm -v "$PWD:/source:ro" -v "$PWD/packages:/out" \
+            -e GITHUB_RUN_NUMBER -e ARCH -e INSTALL_BUILD_DEPS=1 -e DEBIAN_FRONTEND=noninteractive \
+            debian:trixie bash -ec '
+              test "$(dpkg --print-architecture)" = "$ARCH"
+              apt-get -o APT::Update::Error-Mode=any update
+              apt-get install -y --no-install-recommends build-essential git ca-certificates curl
+              /source/tools/build-debian /out
+            ' 2>&1 | tee logs/build.log
+          (cd packages && sha256sum --check "SHA256SUMS-$ARCH")
+
+      - name: Test fresh installation and upgrade from Debian
+        run: |
+          for scenario in fresh upgrade; do
+            docker run --rm -v "$PWD/test:/tests:ro" -v "$PWD/packages:/dist:ro" \
+              -e BIRD_DEB_TEST_CONTAINER=1 debian:trixie bash -ec '
+                apt-get -o APT::Update::Error-Mode=any update
+                bash /tests/debian-package.sh /dist/bird2_*.deb "$1"
+              ' smoke "$scenario" 2>&1 | tee "logs/$scenario.log"
+          done
+
+      - name: Upload verified binaries and build metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bird2-trixie-${{ matrix.arch }}
+          path: packages/
+          if-no-files-found: error
+
+      - name: Preserve failure logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-trixie-${{ matrix.arch }}
+          path: logs/
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bird2-trixie-*
+          merge-multiple: true
+          path: packages
+
+      - name: Verify both architectures and publish the tagged release
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat SHA256SUMS-amd64 SHA256SUMS-arm64 > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "BIRD AOT $GITHUB_REF_NAME" --generate-notes \
+            ./*.deb ./*.buildinfo ./*.changes SHA256SUMS
