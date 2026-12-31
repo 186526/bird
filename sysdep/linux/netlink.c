@@ -1559,12 +1559,17 @@ STATIC_ASSERT(BIRD_NETLINK_BATCH == 16 || BIRD_NETLINK_BATCH == 32 || BIRD_NETLI
 
 /* Filter temporaries expire between entries, so retain only bytes and IDs.
  * A separate socket confines a lost ACK to this walk. */
+enum { NL_ACK_SIZE = 4096, NL_ACK_WIDTH = 65536 / NL_ACK_SIZE };
+
 struct nl_install_batch {
   int fd;
   bool deleting;
   uint limit, count, used;
   u32 seq;
   u32 ids[BIRD_NETLINK_BATCH];
+  struct mmsghdr messages[NL_ACK_WIDTH];
+  struct iovec buffers[NL_ACK_WIDTH];
+  struct sockaddr_nl senders[NL_ACK_WIDTH];
   u32 data[65536 / sizeof(u32)];
 };
 
@@ -1595,6 +1600,17 @@ nl_batch_open(bool deleting)
   batch->deleting = deleting;
   batch->limit = MIN(BIRD_NETLINK_BATCH, size / 4096);
   batch->count = batch->used = batch->seq = 0;
+  /* sendto consumes all request bytes before recvmmsg reuses their space.
+   * Successful ACKs always return a full sockaddr_nl, so msg_namelen stays
+   * valid across receives. Any other length disables this batch. */
+  for (uint pos = 0; pos < NL_ACK_WIDTH; pos++)
+  {
+    batch->buffers[pos] = (struct iovec) { (byte *) batch->data + pos * NL_ACK_SIZE, NL_ACK_SIZE };
+    batch->messages[pos] = (struct mmsghdr) { .msg_hdr = {
+      .msg_name = &batch->senders[pos], .msg_namelen = sizeof(struct sockaddr_nl),
+      .msg_iov = &batch->buffers[pos], .msg_iovlen = 1,
+    }};
+  }
   return batch;
 }
 
@@ -1638,32 +1654,18 @@ nl_batch_ack(struct nl_ack_state *state, const struct mmsghdr *message, uint cou
 static bool
 nl_batch_collect(struct nl_install_batch *batch, struct nl_ack_state *state)
 {
-  /* sendto has consumed the request bytes. Reuse them for capped ACKs. */
-  enum { ACK_SIZE = 4096, WIDTH = sizeof(batch->data) / ACK_SIZE };
-  struct mmsghdr messages[WIDTH] = {};
-  struct iovec buffers[WIDTH];
-  struct sockaddr_nl senders[WIDTH];
-  for (uint pos = 0; pos < WIDTH; pos++)
-  {
-    buffers[pos] = (struct iovec) { (byte *) batch->data + pos * ACK_SIZE, ACK_SIZE };
-    messages[pos].msg_hdr = (struct msghdr) {
-      .msg_name = &senders[pos], .msg_namelen = sizeof(senders[pos]),
-      .msg_iov = &buffers[pos], .msg_iovlen = 1,
-    };
-  }
-
   /* The kernel handles RTM_NEWROUTE before sendto returns. Never block on
    * a dropped response, even when the kernel failed to report ENOBUFS. */
   while (state->remaining)
   {
     int received;
     do
-      received = recvmmsg(batch->fd, messages, MIN(state->remaining, WIDTH), MSG_DONTWAIT, NULL);
+      received = recvmmsg(batch->fd, batch->messages, MIN(state->remaining, NL_ACK_WIDTH), MSG_DONTWAIT, NULL);
     while (received < 0 && errno == EINTR);
     if (received <= 0)
       return false;
     for (int pos = 0; pos < received; pos++)
-      if (!nl_batch_ack(state, &messages[pos], batch->count))
+      if (!nl_batch_ack(state, &batch->messages[pos], batch->count))
         return false;
   }
   return true;
