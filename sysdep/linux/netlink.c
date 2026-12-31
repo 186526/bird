@@ -1699,15 +1699,17 @@ static bool
 nl_batch_queue(struct krt_proto *proto, struct nl_install_batch *batch, struct nlmsghdr *packet, uint id)
 {
   uint size = NLMSG_ALIGN(packet->nlmsg_len);
-  if ((batch->count == batch->limit) || (size > sizeof(batch->data) - batch->used))
-    nl_batch_flush(proto, batch);
-
-  if (nl_batch_disabled || (size > sizeof(batch->data)))
-    return false;
-
+  if ((void *) packet != (byte *) batch->data + batch->used)
+  {
+    if (size > sizeof(batch->data) - batch->used)
+      nl_batch_flush(proto, batch);
+    if (nl_batch_disabled || size > sizeof(batch->data))
+      return false;
+    memcpy((byte *) batch->data + batch->used, packet, size);
+    packet = (void *) ((byte *) batch->data + batch->used);
+  }
   packet->nlmsg_seq = ++batch->seq;
   packet->nlmsg_len = size;
-  memcpy((byte *) batch->data + batch->used, packet, size);
   batch->used += size;
   batch->ids[batch->count++] = id;
   return true;
@@ -1730,8 +1732,15 @@ nl_send_route(struct krt_proto *p, rte *e, int op, struct nl_install_batch *batc
     char buf[0];
   } *r;
 
-  int rsize = sizeof(*r) + bufsize;
-  r = alloca(rsize);
+  uint rsize = sizeof(*r) + bufsize;
+#ifdef BIRD_NETLINK_BATCH
+  if (batch && batch->count == batch->limit)
+    nl_batch_flush(p, batch);
+  if (batch && !nl_batch_disabled && NLMSG_ALIGN(rsize) <= sizeof(batch->data) - batch->used)
+    r = (void *) ((byte *) batch->data + batch->used);
+  else
+#endif
+    r = alloca(rsize);
 
   DBG("nl_send_route(%N,op=%x)\n", net->n.addr, op);
 
