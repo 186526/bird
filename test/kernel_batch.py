@@ -21,7 +21,12 @@ protocol kernel repair {{
   learn;
   scan time 3600;
   metric 32;
-  ipv{family} {{ import none; export filter {{ krt_mtu = 1400; accept; }}; }};
+  ipv{family} {{ import none; export filter {{
+    krt_hoplimit = 49;
+    krt_mtu = 1400;
+    krt_congctl = "reno";
+    accept;
+  }}; }};
 }}
 protocol static models {{ ipv{family}; {routes} }}
 """
@@ -39,6 +44,17 @@ def scan(node):
 def installed(node, option):
     routes = json.loads(node.ip(option, "-j", "route", "show", "proto", "bird"))
     return {route["dst"] for route in routes if route["type"] == "blackhole"}
+
+
+def check_metrics(node, option, prefix):
+    routes = json.loads(node.ip(option, "-j", "route", "show", "exact", prefix, "proto", "bird"))
+    if len(routes) != 1:
+        raise RuntimeError(f"{prefix} expected one installed route: {routes}")
+    metrics = routes[0].get("metrics", [])
+    if isinstance(metrics, list):
+        metrics = {key: value for entry in metrics for key, value in entry.items()}
+    if metrics.get("mtu") != 1400 or metrics.get("hoplimit") != 49 or metrics.get("congestion") != "reno":
+        raise RuntimeError(f"{prefix} unexpected installed metrics: {metrics}")
 
 
 def check_scan(node, option, expected, failed):
@@ -74,11 +90,13 @@ def validate(node, family, shared=False):
         node.ip(option, "route", "add", "blackhole", prefix, "proto", "static", "metric", "32")
     node.cli("enable models")
     node.lab.wait(lambda: installed(node, option) == expected - failed, 10, "partial initial installation")
+    check_metrics(node, option, prefixes[-1])
     errors = {net for net, lines in node.routes(f"table master{family}").items() if " !" in lines[0]}
     if errors != failed:
         raise RuntimeError(f"{option} unexpected initial errors: {errors ^ failed}")
     node.ip(option, "route", "flush", "proto", "bird")
     check_scan(node, option, expected - failed, failed)
+    check_metrics(node, option, prefixes[-1])
     node.ip(option, "route", "flush", "proto", "static")
     check_scan(node, option, expected, set())
     check_scan(node, option, expected, set())

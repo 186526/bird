@@ -1012,17 +1012,21 @@ err:
 STATIC_ASSERT(EA_KRT_METRICS + RTAX_CC_ALGO == EA_KRT_CONGCTL);
 
 static void
-nl_add_metrics(struct nlmsghdr *h, uint bufsize, u32 *metrics, const char *cc_algo, int max)
+nl_add_metrics(struct nlmsghdr *h, uint bufsize, u32 *metrics, const char *cc_algo)
 {
   struct rtattr *a = nl_open_attr(h, bufsize, RTA_METRICS);
-  int t;
-
-  for (t = 1; t < max; t++)
-    if (metrics[0] & (1 << t))
-      if (t == RTAX_CC_ALGO)
-        nl_add_attr_str(h, bufsize, t, cc_algo);
-      else
-        nl_add_attr_u32(h, bufsize, t, metrics[t]);
+  /* Walk just the populated metrics in ascending order, skipping RTAX_UNSPEC. */
+  for (u32 pending = metrics[0] & ~1U; pending; pending &= pending - 1)
+  {
+    uint id = u32_ctz(pending);
+    if (id == RTAX_CC_ALGO)
+    {
+      ASSERT_DIE(cc_algo);
+      nl_add_attr_str(h, bufsize, id, cc_algo);
+    }
+    else
+      nl_add_attr_u32(h, bufsize, id, metrics[id]);
+  }
 
   nl_close_attr(h, a);
 }
@@ -1827,7 +1831,7 @@ nl_send_route(struct krt_proto *p, rte *e, int op, struct nl_install_batch *batc
   }
 
   if (metrics[0])
-    nl_add_metrics(&r->h, rsize, metrics, cc_algo, KRT_METRICS_MAX);
+    nl_add_metrics(&r->h, rsize, metrics, cc_algo);
 
   switch (a->dest)
     {
