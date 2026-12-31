@@ -554,6 +554,50 @@ t_fib_reserve(void)
 }
 
 static int
+t_fib_ip_growth(void)
+{
+  bt_bird_init();
+  bt_config_parse(BT_CONFIG_SIMPLE);
+  const uint families[] = { NET_IP4, NET_IP6 };
+  for (uint pos = 0; pos < ARRAY_SIZE(families); pos++)
+  {
+    pool *storage = rp_new(&root_pool, "IP FIB growth");
+    struct fib table;
+    fib_init(&table, storage, families[pos], sizeof(struct test_node), OFFSETOF(struct test_node, n), 14, NULL);
+    uint count = table.entries_max + 2;
+    struct test_node **nodes = mb_alloc(storage, count * sizeof(*nodes));
+    struct fib_iterator cursor;
+    struct fib_node *first = NULL;
+    for (uint id = 0; id < count; id++)
+    {
+      net_addr_union key;
+      if (families[pos] == NET_IP4)
+        net_fill_ip4(&key.n, ip4_from_u32(id), 32);
+      else
+        net_fill_ip6(&key.n, ip6_build(0, 0, 0, id), 128);
+      if (id == count - 1)
+      {
+        fit_init(&cursor, &table);
+        first = cursor.node;
+      }
+      nodes[id] = fib_get(&table, &key.n);
+    }
+    bt_assert(table.hash_order == 17 && fit_get(&table, &cursor) == first);
+    for (uint id = 0; id < count; id++)
+    {
+      bt_assert(fib_find(&table, nodes[id]->n.addr) == nodes[id]);
+      fib_delete(&table, nodes[id]);
+    }
+    bt_assert(!table.entries && table.hash_order == 10);
+    fib_reserve_empty(&table, 300000);
+    bt_assert(table.hash_order == 18);
+    rfree(storage);
+  }
+  bt_bird_cleanup();
+  return 1;
+}
+
+static int
 t_fib_feed(void)
 {
   bt_bird_init();
@@ -703,6 +747,7 @@ main(int argc, char *argv[])
   bt_test_suite(t_sparse_lengths, "Sparse IP and VPN prefix lengths");
   bt_test_suite(t_ip4_lookup, "IPv4 longest match across damped and withdrawn prefixes");
   bt_test_suite(t_fib_reserve, "Reserve capacity and retain existing nodes");
+  bt_test_suite(t_fib_ip_growth, "Grow and shrink IP indexes with stable nodes and readers");
   bt_test_suite(t_fib_feed, "Bound feed growth and retain suspended readers");
 
   bt_test_suite(t_match_random_net, "Testing random prefix matching");

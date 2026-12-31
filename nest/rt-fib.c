@@ -93,9 +93,10 @@
  * * the table size may be 1M or 2M if we at least happened to have more
  * * 256k is too small, 8M is too big
  *
- * Large tables grow by two orders per rebuild. Occupancy after growth
- * is just over 1/2, well above the 1/5 shrink threshold. After shrinking
- * two orders it is at most 4/5, below the growth threshold of 2.
+ * Large tables normally grow by two orders per rebuild. IP tables also
+ * use three-order steps, leaving 1/4 occupancy above the 1/5 shrink
+ * threshold. After shrinking two orders it is at most 4/5, below the
+ * growth threshold of 2.
  *
  */
 
@@ -108,6 +109,17 @@
 #define HASH_LO_STEP 2
 #define HASH_LO_MIN 10
 
+/* Cross the middle range in two rebuilds instead of three. The last
+ * step ends on the same order as ordinary fourfold growth. */
+static inline uint
+fib_growth_step(uint type, uint order)
+{
+  if (order < 12)
+    return 1;
+  if ((order == 14 || order == 17) && net_val_match(type, NB_IP))
+    return 3;
+  return HASH_HI_STEP;
+}
 
 /* A byte per bucket gives a lower bound on its first hash, comparing the
  * eight bits after the bucket index. Deleting the head can only increase
@@ -191,10 +203,13 @@ fib_init(struct fib *f, pool *p, uint addr_type, uint node_size, uint node_offse
 static void
 fib_shrink(struct fib *table)
 {
-  const uint width = 1u << HASH_LO_STEP;
+  /* Rejoin the even-order sequence without shrinking eightfold, which
+   * would put the table close to another growth on modest churn. */
+  const uint step = (table->hash_order == 17 && net_val_match(table->addr_type, NB_IP)) ? 1 : HASH_LO_STEP;
+  const uint width = 1u << step;
   struct fib_node **old = table->hash_table;
   const byte *bounds = fib_bounds(table);
-  table->hash_order -= HASH_LO_STEP;
+  table->hash_order -= step;
   fib_ht_alloc(table);
 
   for (uint index = 0; index < table->hash_size; index++)
@@ -219,7 +234,7 @@ fib_shrink(struct fib *table)
       head = chain;
       /* The discarded bucket bits become the high bits of the tag.
        * A stale lower bound remains conservative after the shift. */
-      bound = ((offset << 8) | bounds[start + offset]) >> HASH_LO_STEP;
+      bound = ((offset << 8) | bounds[start + offset]) >> step;
     }
     table->hash_table[index] = head;
     fib_bounds(table)[index] = bound;
@@ -280,7 +295,7 @@ static void
 fib_grow(struct fib *table)
 {
   uint order = table->hash_order;
-  uint step = order < 12 ? 1 : HASH_HI_STEP;
+  uint step = fib_growth_step(table->addr_type, order);
   if ((order >= 14) && (order + 2 * HASH_HI_STEP <= table->feed_order))
   {
     /* Only the destination's own growth triggers a rebuild. Never reserve
@@ -294,8 +309,8 @@ fib_grow(struct fib *table)
   fib_expand(table, MIN(step, HASH_HI_MAX - order));
 }
 
-/* Skip intermediate table copies for a known initial load. Follow normal
- * growth thresholds so the final bucket layout stays the same. */
+/* A known load needs just one allocation. Keep the smaller fourfold
+ * steps here, as extra capacity cannot save intermediate rebuilds. */
 void
 fib_reserve(struct fib *fib, uint networks)
 {
