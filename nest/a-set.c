@@ -561,7 +561,25 @@ int_set_sort(struct linpool *pool, const struct adata *src)
 {
   struct adata *dst = lp_alloc_adata(pool, src->length);
   memcpy(dst->data, src->data, src->length);
-  qsort(dst->data, dst->length / 4, 4, int_set_cmp);
+  uint count = int_set_get_size(dst);
+  if (count > 8)
+  {
+    qsort(dst->data, count, sizeof(u32), int_set_cmp);
+    return dst;
+  }
+
+  u32 *values = int_set_get_data(dst);
+  for (uint pos = 1; pos < count; pos++)
+  {
+    u32 value = values[pos];
+    uint slot = pos;
+    while (slot && values[slot - 1] > value)
+    {
+      values[slot] = values[slot - 1];
+      slot--;
+    }
+    values[slot] = value;
+  }
   return dst;
 }
 

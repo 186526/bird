@@ -85,6 +85,26 @@ t_set_int_contains(void)
 }
 
 static int
+t_set_int_sort(void)
+{
+  const u32 input[] = { 0, 1, 0x80000000, 4, 1, 3, 2, UINT32_MAX, UINT32_MAX };
+  const u32 expected[] = { 0, 1, 1, 2, 3, 4, 0x80000000, UINT32_MAX, UINT32_MAX };
+  const uint lengths[] = { 0, 1, 8, 9 };
+  for (uint index = 0; index < ARRAY_SIZE(lengths); index++)
+  {
+    uint count = lengths[index];
+    uint bytes = count * sizeof(u32);
+    adata *source = lp_alloc_adata(tmp_linpool, bytes);
+    memcpy(source->data, input, bytes);
+    adata *sorted = int_set_sort(tmp_linpool, source);
+    bt_assert(sorted != source && sorted->length == bytes);
+    bt_assert(!memcmp(source->data, input, bytes));
+    bt_assert(!memcmp(sorted->data, expected, bytes));
+  }
+  return 1;
+}
+
+static int
 t_set_int_union(void)
 {
   generate_set_sequence(SET_TYPE_INT, SET_SIZE);
@@ -231,6 +251,7 @@ main(int argc, char *argv[])
   bt_init(argc, argv);
 
   bt_test_suite(t_set_int_contains, "Testing sets of integers: contains, get_data");
+  bt_test_suite(t_set_int_sort,     "Sort short and long community copies without changing the input");
   bt_test_suite(t_set_int_format,   "Testing sets of integers: format");
   bt_test_suite(t_set_int_union,    "Testing sets of integers: union");
   bt_test_suite(t_set_int_delete,   "Testing sets of integers: delete");
