@@ -113,6 +113,11 @@ Cached route attributes and their normalized list share one allocation.
 The list follows the MPLS stack and optional lookup index. Combined sizes
 up to 384 bytes use per-size slabs in 16-byte steps. Larger records use
 a pool block. Routes without a list keep their label-specific slabs.
+With fast helpers, BGP reads eight common attributes, including ORIGIN,
+by slot in indexed lists. Pending edits use the regular chain lookup.
+Export uses the same index for Community checks. Sorting a copy of up
+to eight standard communities uses insertion sort. Larger sets still
+use qsort. Run obj/nest/a-set_test to check both paths.
 Run bash test/rta_index.sh to check both storage paths and shared values.
 
 Linux scan repairs and initial static exports can use BIRD_NETLINK_BATCH
@@ -120,6 +125,9 @@ Linux scan repairs and initial static exports can use BIRD_NETLINK_BATCH
 contain direct, static, BGP and OSPF channels. Tables with recursive
 dependencies, subscribers or relaying channels use synchronous writes.
 Each request is matched to its acknowledgement before its sync bit is set.
+The encoder writes directly into available batch space and reuses receive
+descriptors across sends. An oversized request uses a temporary buffer.
+Only the populated kernel metrics are encoded, in ascending ID order.
 Missing acknowledgements disable batching and trigger another scan.
 During pruning, eligible shared tables can batch pure withdrawals.
 Replacements, operation changes and the end of each prune slice drain
@@ -154,6 +162,20 @@ On growth the FIB splits sorted chains only at new bucket boundaries.
 It reads up to 32 old buckets together and prefetches the first two
 nodes of each chain. Run obj/nest/rt-fib_test to check equal hashes,
 reader migration and the order of split and merged chains.
+
+IPv4 and IPv6 indexes can grow from 16384 to 131072 to 1048576 buckets,
+avoiding one rebuild on a full feed. The middle step can use twice as
+many buckets as fourfold growth, and the last step up to four times as
+many for tables just above 262145 entries. At one million entries the
+bucket count is unchanged. Explicit reservations for known loads keep
+fourfold steps above 4096 buckets. On shrink, 131072 buckets merge into 65536
+before the usual fourfold reductions resume. Run obj/nest/rt-fib_test
+to check both families, including a suspended reader.
+
+On large IP tables, initial BGP feeds with export none can use network
+allocation order when debugging, export limits and export tables are off
+and only the best route is considered. Protocol checks and export
+counters still run for every eligible route.
 
 Large cross-table feeds can combine two bucket rebuilds on insertion.
 The destination must have at least 16384 buckets and more than twice
@@ -286,7 +308,8 @@ After building the daemon with GCC, run `bash test/txqueue_collision.sh'
 to check IPv4 and IPv6 replacements, resizing and reference release with ASan
 and UBSan. The test links against the configured daemon objects. Run
 `python3 -B test/bgp_preencode.py --suite /path/to/BIRD2-Rust/tests/interop'
-for dual-stack checks of the inline and worker encoders.
+for dual-stack checks of the inline and worker encoders and initial
+export none accounting on at least 4096 networks.
 
 Documentation
 =============
