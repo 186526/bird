@@ -17,6 +17,7 @@
 #include "nest/protocol.h"
 #include "nest/route.h"
 #include "nest/attrs.h"
+#include "nest/ea-index.h"
 #include "nest/mpls.h"
 #include "conf/conf.h"
 #include "lib/resource.h"
@@ -2305,14 +2306,14 @@ bgp_preexport(struct channel *C, rte *e)
   /* Handle well-known communities, RFC 1997 */
   struct eattr *a;
   if (p->cf->interpret_communities &&
-      (a = bgp_find_attr(e->attrs->eattrs, BA_COMMUNITY)) &&
+      (a = ea_find_fast(e->attrs->eattrs, EA_CODE(PROTOCOL_BGP, BA_COMMUNITY))) &&
       bgp_blocked_community(p, a->u.ptr))
     return -1;
 
   /* Do not export routes marked with OTC to upstream, RFC 9234 */
   if (bgp_channel_is_role_applicable(c))
   {
-    a = bgp_find_attr(e->attrs->eattrs, BA_ONLY_TO_CUSTOMER);
+    a = ea_find_fast(e->attrs->eattrs, EA_CODE(PROTOCOL_BGP, BA_ONLY_TO_CUSTOMER));
     if (a && (p->cf->local_role==BGP_ROLE_CUSTOMER ||
 	      p->cf->local_role==BGP_ROLE_PEER ||
 	      p->cf->local_role==BGP_ROLE_RS_CLIENT))
@@ -2520,7 +2521,8 @@ bgp_origin_lookup(struct bgp_proto *peer, struct bgp_channel *channel, rte *rout
       (slot->same_link != same_link) || (slot->same_gateway != same_gateway))
   {
     /* A pinned immutable RTA has passed both checks at insertion. */
-    if (bgp_find_attr(attrs->eattrs, BA_AIGP) || bgp_find_attr(attrs->eattrs, BA_MPLS_LABEL_STACK))
+    if (ea_find_fast(attrs->eattrs, EA_CODE(PROTOCOL_BGP, BA_AIGP)) ||
+        ea_find_fast(attrs->eattrs, EA_CODE(PROTOCOL_BGP, BA_MPLS_LABEL_STACK)))
       return NULL;
 
     bgp_forget_origin(slot);
