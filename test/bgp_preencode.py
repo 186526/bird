@@ -18,18 +18,7 @@ def config(peer, family, count, size):
     addr = "192.0.2." if family == 4 else "2001:db8::"
     routes = "\n".join(f"route {prefix} blackhole;" for prefix in sorted(prefixes(family, size)))
     communities = "\n".join(f"bgp_community.add((64512, {value}));" for value in range(count))
-    return f"""
-router id 192.0.2.{peer};
-filter compiler mode off;
-protocol device {{}}
-protocol static source_routes {{ ipv{family}; {routes if peer == 1 else ''} }}
-protocol bgp session1 {{
-  debug {{ packets }};
-  local {addr}{peer} as 6500{peer};
-  neighbor {addr}{other} as 6500{other};
-  connect delay time 1;
-  connect retry time 2;
-  ipv{family} {{
+    policy = f"""
     import filter {{
       if bgp_path.first != 65001 then reject;
       if bgp_community.len != {count} then reject;
@@ -41,7 +30,20 @@ protocol bgp session1 {{
       {communities}
       accept;
     }};
-  }};
+""" if count else "import all; export none;"
+    debug = "debug { packets };" if count else ""
+    return f"""
+router id 192.0.2.{peer};
+filter compiler mode off;
+protocol device {{}}
+protocol static source_routes {{ ipv{family}; {routes if peer == 1 else ''} }}
+protocol bgp session1 {{
+  {debug}
+  local {addr}{peer} as 6500{peer};
+  neighbor {addr}{other} as 6500{other};
+  connect delay time 1;
+  connect retry time 2;
+  ipv{family} {{ {policy} }};
 }}
 """
 
@@ -54,6 +56,8 @@ def exercise(lab, family, count, args):
     sender.start("new", config(1, family, count, args.routes))
     receiver.start("new", config(2, family, count, args.routes))
     lab.wait_up(sender, "session1", "Established")
+    if not count:
+        return check_rejected(sender, receiver, family, args.routes)
     expected = prefixes(family, args.routes)
 
     def routes():
@@ -66,6 +70,17 @@ def exercise(lab, family, count, args):
     lab.wait(lambda: routes() == expected, 10, f"IPv{family} readvertisements")
     if count == 80 and not args.sync and "Cached pre-encoded UPDATE attributes" not in sender.log():
         raise RuntimeError(f"IPv{family} background encoder did not supply any UPDATE")
+
+
+def check_rejected(sender, receiver, family, size):
+    def filtered():
+        reply = sender.cli("show protocols all session1")
+        return any(line.split() == ["Export", "updates:", str(size), "0", str(size), "---", "0"]
+                   for _, line in reply)
+
+    sender.lab.wait(filtered, 10, f"IPv{family} export none accounting")
+    if receiver.routes(f"table master{family} protocol session1"):
+        raise RuntimeError(f"IPv{family} received routes despite export none")
 
 
 def main():
@@ -84,7 +99,10 @@ def main():
     netlab.enter_namespace()
     # Each family spans multiple UPDATEs with both small inline attributes
     # and attributes large enough to submit to the encoder worker.
-    for count in (1, 80):
+    # Zero selects export none on a table large enough for ordered feeds.
+    for count in (1, 80, 0):
+        if not count:
+            args.routes = max(4096, args.routes)
         lab = netlab.Lab({"new": args.build.resolve() / "bird"})
         try:
             for family in (4, 6):

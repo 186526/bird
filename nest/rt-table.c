@@ -3548,7 +3548,9 @@ rt_feed_channel(struct channel *c)
   if (!c->feed_active && c->table->order && c->table->fib.entries >= 4096 &&
       !c->out_limit.action && !c->out_table &&
       ((c->proto->proto->class == PROTOCOL_BGP && c->ra_mode == RA_OPTIMAL &&
-        c->out_filter == FILTER_ACCEPT) || rt_order_pipe(c)))
+        (c->out_filter == FILTER_ACCEPT ||
+         (c->out_filter == FILTER_REJECT && !c->refeeding && !c->proto->debug))) ||
+       rt_order_pipe(c)))
   {
     c->feed_end = c->table->order->end;
     c->feed_slot = 1;
