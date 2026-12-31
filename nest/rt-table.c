@@ -848,7 +848,6 @@ rte_trace_out(uint flag, struct channel *c, rte *e, char *msg)
 
 struct export_eval {
   linpool *pool;
-  int silent;
   uint verdict;
   int flags;
 };
@@ -859,9 +858,9 @@ export_filter_(struct channel *c, rte *rt0, rte **rt_free, struct export_eval ev
   struct proto *p = c->proto;
   const struct filter *filter = c->out_filter;
   struct proto_stats *stats = &c->stats;
-  int silent = eval.silent;
+  int silent = eval.flags & FF_SILENT;
   /* A rejected route is discarded by a silent caller, so its attributes are unobservable */
-  int flags = eval.flags | (silent ? (FF_SILENT | FF_DISCARD_REJECT) : 0);
+  int flags = eval.flags | (silent ? FF_DISCARD_REJECT : 0);
   rte *rt;
   int v;
 
@@ -913,7 +912,8 @@ export_filter_(struct channel *c, rte *rt0, rte **rt_free, struct export_eval ev
 static inline rte *
 export_filter(struct channel *c, rte *rt0, rte **rt_free, int silent)
 {
-  return export_filter_(c, rt0, rt_free, (struct export_eval) { rte_update_pool, silent });
+  struct export_eval eval = { .pool = rte_update_pool, .flags = silent ? FF_SILENT : 0 };
+  return export_filter_(c, rt0, rt_free, eval);
 }
 
 static void
@@ -1110,7 +1110,8 @@ rt_export_merged(struct channel *c, net *net, rte **rt_free, linpool *pool, int 
   if (!rte_is_valid(best0))
     return NULL;
 
-  best = export_filter_(c, best0, rt_free, (struct export_eval) { pool, silent });
+  struct export_eval eval = { .pool = pool, .flags = silent ? FF_SILENT : 0 };
+  best = export_filter_(c, best0, rt_free, eval);
 
   if (!best || !rte_is_reachable(best))
     return best;
@@ -1120,7 +1121,7 @@ rt_export_merged(struct channel *c, net *net, rte **rt_free, linpool *pool, int 
     if (!rte_mergable(best0, rt0))
       continue;
 
-    rt = export_filter_(c, rt0, &tmp, (struct export_eval) { pool, 1 });
+    rt = export_filter_(c, rt0, &tmp, (struct export_eval) { .pool = pool, .flags = FF_SILENT });
 
     if (!rt)
       continue;
