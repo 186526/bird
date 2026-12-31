@@ -47,6 +47,7 @@
 #include "nest/bird.h"
 #include "nest/route.h"
 #include "nest/protocol.h"
+#include "nest/ea-index.h"
 #include "nest/iface.h"
 #include "nest/cli.h"
 #include "nest/attrs.h"
@@ -433,34 +434,6 @@ nexthop_free(struct nexthop *o)
  */
 
 #ifdef CONFIG_FAST_HELPERS
-struct ea_index {
-  u64 present;
-  byte offset[7];
-};
-
-static inline uint
-ea_slot(uint id)
-{
-  if (EA_PROTO(id) != PROTOCOL_BGP) return 7;
-  switch (EA_ID(id))
-  {
-  case 2: return 0;
-  case 3: return 1;
-  case 4: return 2;
-  case 5: return 3;
-  case 8: return 4;
-  case 16: return 5;
-  case 32: return 6;
-  default: return 7;
-  }
-}
-
-static inline u64
-ea_presence(uint id)
-{
-  return 1ULL << ea_presence_bit(id);
-}
-
 u64
 ea_presence_mask(const ea_list *list)
 {
@@ -479,7 +452,7 @@ ea_index_init(ea_list *list)
     uint id = list->attrs[pos - 1].id;
     index->present |= ea_presence(id);
     uint slot = ea_slot(id);
-    if (slot < 7) index->offset[slot] = pos;
+    if (slot < ARRAY_SIZE(index->offset)) index->offset[slot] = pos;
   }
   list->flags |= EALF_INDEXED;
 }
@@ -499,7 +472,7 @@ ea__find(ea_list *e, unsigned id)
 	const struct ea_index *index = (const struct ea_index *) e - 1;
 	if (!(index->present & ea_presence(id))) return NULL;
 	uint slot = ea_slot(id);
-	if (slot < 7)
+	if (slot < ARRAY_SIZE(index->offset))
 	  return index->offset[slot] ? e->attrs + (index->offset[slot] - 1) : NULL;
       }
 #endif

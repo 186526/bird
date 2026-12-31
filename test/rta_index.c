@@ -186,6 +186,43 @@ check_storage(uint labels, uint length)
 }
 
 static void
+check_bgp_index(void)
+{
+  linpool *pool = lp_new(&root_pool);
+  const uint codes[] = { 1, 2, 3, 4, 5, 8, 16, 32, 99 };
+  const uint origin = EA_CODE(PROTOCOL_BGP, 1);
+  rta key = { .source = RTS_BGP };
+  for (uint pos = 0; pos < ARRAY_SIZE(codes); pos++)
+    ea_set_attr_u32(&key.eattrs, pool, EA_CODE(PROTOCOL_BGP, codes[pos]), 0,
+                    EAF_TYPE_INT, codes[pos]);
+
+  rta *cached = rta_lookup(&key);
+  ea_list *pending = cached->eattrs;
+#ifdef CONFIG_FAST_HELPERS
+  assert(pending->flags & EALF_INDEXED);
+#endif
+  for (uint code = 0; code <= 255; code++)
+  {
+    uint id = EA_CODE(PROTOCOL_BGP, code);
+    assert(ea_find_fast(pending, id) == ea_find(pending, id));
+  }
+  for (uint pos = 0; pos < ARRAY_SIZE(codes); pos++)
+    assert(ea_find_fast(pending, EA_CODE(PROTOCOL_BGP, codes[pos]))->u.data == codes[pos]);
+
+  /* Code 65 aliases ORIGIN in the presence mask. */
+  assert(!ea_find_fast(pending, EA_CODE(PROTOCOL_BGP, 65)));
+  ea_unset_attr(&pending, pool, true, origin);
+  assert(!ea_find_fast(pending, origin));
+  assert(ea_find_fast(pending, origin | EA_ALLOW_UNDEF) == &pending->attrs[0]);
+  ea_set_attr_u32(&pending, pool, origin, 0, EAF_TYPE_INT, 2);
+  assert(ea_find_fast(pending, origin)->u.data == 2);
+  assert(ea_find_fast(cached->eattrs, origin)->u.data == 1);
+  rta_free(cached);
+  rfree(pool);
+  assert(!rta_cache_count);
+}
+
+static void
 check_collisions(void)
 {
   rta *entries[24];
@@ -283,6 +320,7 @@ main(void)
   check_storage(0, 24);
   check_storage(1, 24);
   check_storage(MPLS_MAX_LABEL_STACK, 512);
+  check_bgp_index();
   check_collisions();
   check_resize();
   check_churn();
